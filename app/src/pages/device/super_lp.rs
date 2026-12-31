@@ -330,7 +330,7 @@ impl<'a> ExtentCursor<'a> {
         Ok(())
     }
 
-    fn write_stream<R: Read>(
+    fn write_stream<R: Read + Send>(
         &mut self,
         dev: &mut Device<'_, PortType>,
         section: PartitionKind,
