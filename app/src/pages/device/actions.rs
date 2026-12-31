@@ -207,6 +207,7 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(ErasePartition),
         Box::new(EraseFrp),
         Box::new(FormatData),
+        Box::new(FormatAll),
         Box::new(DumpAllPartitions),
         Box::new(DumpNvPartitions),
         Box::new(DumpSuperPartition),
@@ -1048,7 +1049,11 @@ impl TranssionFlashOptions {
         let choices = vec![
             ("Pre-Flash: Repartition (PGPT)".to_string(), "repartition".to_string(), true),
             ("Pre-Flash: Backup NVRAM (NV-Backup)".to_string(), "backup_nvram".to_string(), false),
-            ("Pre-Flash: Format All".to_string(), "format_all".to_string(), false),
+            (
+                "Pre-Flash: Format All (Formats All Partitions)".to_string(),
+                "format_all".to_string(),
+                false,
+            ),
             (
                 "Pre-Flash: Firmware Upgrade (Keep Data)".to_string(),
                 "firmware_upgrade".to_string(),
@@ -1139,6 +1144,23 @@ fn format_all_partitions(dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> a
 
     io.progress_finish("Format All complete.");
     Ok(())
+}
+
+pub struct FormatAll;
+
+impl DeviceAction for FormatAll {
+    fn changes_layout(&self) -> bool {
+        true
+    }
+
+    fn label(&self) -> &'static str {
+        "Format All (Formats All Partitions)"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        format_all_partitions(dev, io)?;
+        Ok(true)
+    }
 }
 
 pub struct FlashTranssionFirmware;
