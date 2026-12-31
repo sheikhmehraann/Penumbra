@@ -33,6 +33,11 @@ impl ListItemEntry {
         Self { label: label.into(), value, icon, style: None, toggle: false }
     }
 
+    pub const fn with_toggle(mut self, toggle: bool) -> Self {
+        self.toggle = toggle;
+        self
+    }
+
     pub const fn is_toggled(&self) -> bool {
         self.toggle
     }

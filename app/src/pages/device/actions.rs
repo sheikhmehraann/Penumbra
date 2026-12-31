@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use penumbra::activity::DeviceActivity;
 use penumbra::hacc::LockState;
 use penumbra::port::PortType;
-use penumbra::{BootMode, Device, Partition, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage};
+use penumbra::{BootMode, Device, Partition, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage, StorageType};
 
 use super::worker::{DeviceCommand, DeviceEvent};
 use crate::components::ActivityExt;
@@ -113,6 +113,19 @@ impl<'a> DeviceIo<'a> {
         loop {
             match self.cmd_rx.recv() {
                 Ok(DeviceCommand::PartitionsChosen(names)) if !names.is_empty() => {
+                    return Some(names);
+                }
+                Ok(DeviceCommand::Cancel) | Err(_) => return None,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn ask_flash_options(&self, options: Vec<(String, String, bool)>) -> Option<Vec<String>> {
+        let _ = self.event_tx.send(DeviceEvent::NeedFlashOptions(options));
+        loop {
+            match self.cmd_rx.recv() {
+                Ok(DeviceCommand::PartitionsChosen(names)) => {
                     return Some(names);
                 }
                 Ok(DeviceCommand::Cancel) | Err(_) => return None,
@@ -1018,14 +1031,119 @@ impl DeviceAction for FlashScatter {
     }
 }
 
+struct TranssionFlashOptions {
+    erase_preloader: bool,
+    repartition: bool,
+    backup_nvram: bool,
+    format_all: bool,
+    firmware_upgrade: bool,
+    reboot: bool,
+    reset_frp: bool,
+}
+
+impl TranssionFlashOptions {
+    fn prompt(io: &DeviceIo<'_>) -> Option<Self> {
+        let choices = vec![
+            ("Pre-Flash: Repartition (PGPT)".to_string(), "repartition".to_string(), true),
+            ("Pre-Flash: Backup NVRAM (NV-Backup)".to_string(), "backup_nvram".to_string(), false),
+            ("Pre-Flash: Format All".to_string(), "format_all".to_string(), false),
+            (
+                "Pre-Flash: Firmware Upgrade (Keep Data)".to_string(),
+                "firmware_upgrade".to_string(),
+                false,
+            ),
+            (
+                "Connection: Force BROM (Erase Preloader)".to_string(),
+                "erase_preloader".to_string(),
+                false,
+            ),
+            ("Post-Flash: Reboot".to_string(), "reboot".to_string(), true),
+            ("Post-Flash: Reset FRP".to_string(), "reset_frp".to_string(), true),
+        ];
+
+        let selected = io.ask_flash_options(choices)?;
+        let has = |key: &str| selected.iter().any(|s| s == key);
+
+        Some(Self {
+            erase_preloader: has("erase_preloader"),
+            repartition: has("repartition"),
+            backup_nvram: has("backup_nvram"),
+            format_all: has("format_all"),
+            firmware_upgrade: has("firmware_upgrade"),
+            reboot: has("reboot"),
+            reset_frp: has("reset_frp"),
+        })
+    }
+}
+
+fn repartition_from_dir(
+    dev: &mut Device<'_, PortType>,
+    io: &DeviceIo<'_>,
+    rom_dir: &Path,
+) -> anyhow::Result<()> {
+    let Some(storage) = dev.get_storage() else {
+        return Ok(());
+    };
+    let pgpt_name = match storage.storage_type() {
+        StorageType::Ufs => "PGPT_UFS",
+        StorageType::Emmc => "PGPT_EMMC",
+        _ => return Ok(()),
+    };
+    let pgpt_path = rom_dir.join(pgpt_name);
+    if !pgpt_path.is_file() {
+        return Ok(());
+    }
+
+    let Some(pgpt_part) = dev.partitions_iter().find(|p| p.name == "pgpt" && p.size > 0) else {
+        return Ok(());
+    };
+
+    let size = DeviceIo::get_image_size(&pgpt_path, &pgpt_part)?;
+    let file = File::open(&pgpt_path)?;
+    let mut reader = BufReader::new(file);
+
+    io.progress_start(size, &format!("Repartitioning from {pgpt_name}..."));
+    let reporter = io.progress_reporter();
+    dev.write_partition("pgpt", size, &mut reader, move |written, _| {
+        reporter.update(written, Some(format!("Writing {pgpt_name}...")));
+    })?;
+    io.progress_finish("Repartition complete.");
+    Ok(())
+}
+
+fn format_all_partitions(dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<()> {
+    let targets: Vec<Partition> = dev
+        .partitions_iter()
+        .filter(|p| p.size > 0 && p.name != "pgpt" && p.name != "sgpt")
+        .collect();
+
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let total_bytes: u64 = targets.iter().map(|p| p.size).sum();
+    let mut bytes_done: u64 = 0;
+
+    io.progress_start(total_bytes, "Formatting all partitions...");
+    let reporter = io.progress_reporter();
+
+    for partition in &targets {
+        let name = partition.name.clone();
+        let reporter = reporter.clone();
+        dev.erase_partition(&partition.name, move |written, _| {
+            reporter.update(bytes_done + written, Some(format!("Formatting '{name}'...")));
+        })?;
+        bytes_done += partition.size;
+    }
+
+    io.progress_finish("Format All complete.");
+    Ok(())
+}
+
 pub struct FlashTranssionFirmware;
 
 impl DeviceAction for FlashTranssionFirmware {
     fn changes_layout(&self) -> bool {
-        true
-    }
-
-    fn disconnects(&self) -> bool {
         true
     }
 
@@ -1063,8 +1181,24 @@ impl DeviceAction for FlashTranssionFirmware {
             target.and_then(|name| regions.into_iter().find(|(r, _)| r == &name))
         };
 
-        io.status("Backing up NV partitions to NV-Backup...");
-        let _ = dump_nv_partitions(dev, io)?;
+        let Some(opts) = TranssionFlashOptions::prompt(io) else {
+            return Ok(false);
+        };
+
+        if opts.backup_nvram {
+            io.status("Backing up NV partitions to NV-Backup...");
+            let _ = dump_nv_partitions(dev, io)?;
+        }
+
+        if opts.format_all {
+            io.status("Formatting all partitions...");
+            format_all_partitions(dev, io)?;
+        }
+
+        if opts.repartition {
+            io.status("Repartitioning from PGPT...");
+            repartition_from_dir(dev, io, &rom_dir)?;
+        }
 
         io.status("Flashing Base firmware...");
         flash_scatter_file(dev, io, &base_scatter, "Flashing Base firmware...")?;
@@ -1075,19 +1209,32 @@ impl DeviceAction for FlashTranssionFirmware {
             flash_scatter_file(dev, io, &region_scatter, &msg)?;
         }
 
-        io.status("Wiping data (userdata & metadata)...");
-        if dev
-            .partitions_iter()
-            .any(|p| p.size > 0 && (p.name == "userdata" || p.name == "metadata"))
+        if !opts.firmware_upgrade
+            && !opts.format_all
+            && dev
+                .partitions_iter()
+                .any(|p| p.size > 0 && (p.name == "userdata" || p.name == "metadata"))
         {
+            io.status("Wiping data (userdata & metadata)...");
             format_data_partitions(dev, io)?;
         }
 
-        io.status("Resetting FRP...");
-        let _ = erase_frp_partition(dev, io)?;
+        if opts.reset_frp {
+            io.status("Resetting FRP...");
+            let _ = erase_frp_partition(dev, io)?;
+        }
 
-        io.status("Rebooting system...");
-        dev.reboot(BootMode::Normal)?;
+        if opts.erase_preloader
+            && dev.partitions_iter().any(|p| p.name == "preloader" && p.size > 0)
+        {
+            io.status("Erasing preloader (Force BROM)...");
+            dev.erase_partition("preloader", |_, _| {})?;
+        }
+
+        if opts.reboot {
+            io.status("Rebooting system...");
+            dev.reboot(BootMode::Normal)?;
+        }
 
         io.progress_finish("Transsion firmware flash complete.");
         Ok(true)
