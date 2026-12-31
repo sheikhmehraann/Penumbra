@@ -207,7 +207,6 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(ErasePartition),
         Box::new(EraseFrp),
         Box::new(FormatData),
-        Box::new(FormatAll),
         Box::new(DumpAllPartitions),
         Box::new(DumpNvPartitions),
         Box::new(DumpSuperPartition),
@@ -1144,23 +1143,6 @@ fn format_all_partitions(dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> a
 
     io.progress_finish("Format All complete.");
     Ok(())
-}
-
-pub struct FormatAll;
-
-impl DeviceAction for FormatAll {
-    fn changes_layout(&self) -> bool {
-        true
-    }
-
-    fn label(&self) -> &'static str {
-        "Format All (Formats All Partitions)"
-    }
-
-    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
-        format_all_partitions(dev, io)?;
-        Ok(true)
-    }
 }
 
 pub struct FlashTranssionFirmware;
