@@ -190,6 +190,8 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(WritePartition),
         Box::new(FlashPartitionBothSlots),
         Box::new(ErasePartition),
+        Box::new(EraseFrp),
+        Box::new(FormatData),
         Box::new(DumpAllPartitions),
         Box::new(DumpNvPartitions),
         Box::new(DumpSuperPartition),
@@ -426,6 +428,74 @@ impl DeviceAction for ErasePartition {
         }
 
         io.progress_finish("Partition erase complete.");
+        Ok(true)
+    }
+}
+
+pub struct EraseFrp;
+
+impl DeviceAction for EraseFrp {
+    fn changes_layout(&self) -> bool {
+        true
+    }
+
+    fn label(&self) -> &'static str {
+        "Erase FRP"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        let Some(frp) = dev.partitions_iter().find(|p| p.name == "frp" && p.size > 0) else {
+            anyhow::bail!("Partition 'frp' not found on this device.");
+        };
+
+        io.progress_start(frp.size, "Erasing FRP...");
+        let reporter = io.progress_reporter();
+        dev.erase_partition("frp", move |written, _| {
+            reporter.update(written, Some("Erasing 'frp'...".to_string()));
+        })?;
+
+        io.progress_finish("FRP erased.");
+        Ok(true)
+    }
+}
+
+pub struct FormatData;
+
+impl DeviceAction for FormatData {
+    fn changes_layout(&self) -> bool {
+        true
+    }
+
+    fn label(&self) -> &'static str {
+        "Format Data"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        let targets: Vec<Partition> = dev
+            .partitions_iter()
+            .filter(|p| p.size > 0 && (p.name == "userdata" || p.name == "metadata"))
+            .collect();
+
+        if targets.is_empty() {
+            anyhow::bail!("Neither 'userdata' nor 'metadata' partition was found on this device.");
+        }
+
+        let total_bytes: u64 = targets.iter().map(|p| p.size).sum();
+        let mut bytes_done: u64 = 0;
+
+        io.progress_start(total_bytes, "Formatting data...");
+        let reporter = io.progress_reporter();
+
+        for partition in &targets {
+            let name = partition.name.clone();
+            let reporter = reporter.clone();
+            dev.erase_partition(&partition.name, move |written, _| {
+                reporter.update(bytes_done + written, Some(format!("Formatting '{name}'...")));
+            })?;
+            bytes_done += partition.size;
+        }
+
+        io.progress_finish("Data formatted.");
         Ok(true)
     }
 }
