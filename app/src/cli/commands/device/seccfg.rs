@@ -6,6 +6,7 @@
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use log::info;
+use penumbra::error::{Error as PenumbraCrateError, PenumbraError};
 use penumbra::hacc::LockState;
 use penumbra::{Device, MtkPort};
 
@@ -43,23 +44,19 @@ impl DeviceCommand for SeccfgArgs {
         state.connection_type = CONN_DA;
         state.flash_mode = 1;
 
-        match self.action {
-            SeccfgAction::Unlock => {
-                info!("Unlocking seccfg...");
-                if dev.set_seccfg_lock_state(LockState::Unlock).is_err() {
-                    info!("Failed to unlock seccfg or already unlocked.");
-                    return Ok(());
-                }
-                info!("Unlocked seccfg!");
-            }
-            SeccfgAction::Lock => {
-                info!("Locking seccfg partition...");
-                if dev.set_seccfg_lock_state(LockState::Lock).is_err() {
-                    info!("Failed to lock seccfg or already locked.");
-                    return Ok(());
-                }
-                info!("Locked seccfg!");
-            }
+        let (target_state, verb, past) = match self.action {
+            SeccfgAction::Unlock => (LockState::Unlock, "Unlocking", "Unlocked"),
+            SeccfgAction::Lock => (LockState::Lock, "Locking", "Locked"),
+        };
+
+        info!("{verb} seccfg...");
+        dev.set_seccfg_lock_state(target_state)?;
+        info!("{past} seccfg!");
+
+        match dev.set_rpmb_lock_state(target_state) {
+            Ok(()) => info!("{past} RPMB lock state!"),
+            Err(PenumbraCrateError::Penumbra(PenumbraError::RpmbLockStateNotSupported)) => {}
+            Err(err) => return Err(err.into()),
         }
 
         Ok(())

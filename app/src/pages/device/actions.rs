@@ -155,6 +155,13 @@ impl DeviceAction for UnlockBootloader {
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
         io.status("Unlocking bootloader...");
         dev.set_seccfg_lock_state(LockState::Unlock)?;
+        match dev.set_rpmb_lock_state(LockState::Unlock) {
+            Ok(())
+            | Err(penumbra::error::Error::Penumbra(
+                penumbra::error::PenumbraError::RpmbLockStateNotSupported,
+            )) => {}
+            Err(err) => return Err(err.into()),
+        }
         io.status("Bootloader unlocked.");
         Ok(true)
     }
@@ -170,6 +177,13 @@ impl DeviceAction for LockBootloader {
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
         io.status("Locking bootloader...");
         dev.set_seccfg_lock_state(LockState::Lock)?;
+        match dev.set_rpmb_lock_state(LockState::Lock) {
+            Ok(())
+            | Err(penumbra::error::Error::Penumbra(
+                penumbra::error::PenumbraError::RpmbLockStateNotSupported,
+            )) => {}
+            Err(err) => return Err(err.into()),
+        }
         io.status("Bootloader locked.");
         Ok(true)
     }
@@ -184,8 +198,7 @@ impl DeviceAction for ReadPartition {
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
         let Some(partitions) = io.ask_partitions() else { return Ok(false) };
-        let partitions: Vec<Partition> =
-            partitions.into_iter().filter(|p| p.size > 0).collect();
+        let partitions: Vec<Partition> = partitions.into_iter().filter(|p| p.size > 0).collect();
         let Some(output_dir) = io.ask_file("Output dump directory", true, None) else {
             return Ok(false);
         };
@@ -228,8 +241,7 @@ impl DeviceAction for WritePartition {
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
         let Some(partitions) = io.ask_partitions() else { return Ok(false) };
-        let partitions: Vec<Partition> =
-            partitions.into_iter().filter(|p| p.size > 0).collect();
+        let partitions: Vec<Partition> = partitions.into_iter().filter(|p| p.size > 0).collect();
 
         // user first selects partitions, then for each one of them we ask for the specific file to
         // write.
@@ -310,10 +322,8 @@ impl DeviceAction for DumpAllPartitions {
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
-        let partitions: Vec<Partition> = dev
-            .partitions_iter()
-            .filter(|p| p.name != "userdata" && p.size > 0)
-            .collect();
+        let partitions: Vec<Partition> =
+            dev.partitions_iter().filter(|p| p.name != "userdata" && p.size > 0).collect();
 
         let Some(output_dir) = io.ask_file("Output dump directory", true, None) else {
             return Ok(false);

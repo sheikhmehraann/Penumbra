@@ -1029,14 +1029,15 @@ impl DownloadProtocolExt for Xml {
         let mut dec_hash = [0u8; 32];
         let mut verified_algo = None;
 
-        for algo in [SecCfgAlgo::Sha, SecCfgAlgo::HWv4] {
+        for algo in [SecCfgAlgo::Sha, SecCfgAlgo::SW, SecCfgAlgo::HWv4] {
             let anticlone = match algo {
-                SecCfgAlgo::Sha => false,
-                SecCfgAlgo::HWv4 => true,
+                SecCfgAlgo::Sha => None,
+                SecCfgAlgo::SW => Some(false),
+                SecCfgAlgo::HWv4 => Some(true),
                 _ => continue,
             };
 
-            if anticlone {
+            if let Some(anticlone) = anticlone {
                 sej_params.anti_clone = anticlone;
                 exts::sej_aes(
                     self,
@@ -1103,6 +1104,10 @@ impl DownloadProtocolExt for Xml {
 
         let mut info =
             SecRpmbInfo::try_read(&buf).map_err(|_| PenumbraError::RpmbLockStateNotSupported)?;
+
+        if info.lock_state() == state {
+            return Ok(());
+        }
 
         info.set_lock_state(state);
 
