@@ -74,6 +74,7 @@ pub struct DevicePage {
     reconnect: bool,
     busy: bool,
     explorer_dirs_only: bool,
+    allow_empty_selection: bool,
 }
 
 impl DevicePage {
@@ -125,6 +126,7 @@ impl DevicePage {
             reconnect: true,
             busy: false,
             explorer_dirs_only: false,
+            allow_empty_selection: false,
         }
     }
 
@@ -223,6 +225,7 @@ impl DevicePage {
 
                 DeviceEvent::NeedPartitions => {
                     self.busy = false;
+                    self.allow_empty_selection = false;
                     self.partition_list.items = Self::partition_items(&self.all_partitions);
                     self.focused = FocusedPanel::PartitionMenu;
                     self.partition_list.toggled = true;
@@ -231,6 +234,7 @@ impl DevicePage {
 
                 DeviceEvent::NeedDualSlotPartitions => {
                     self.busy = false;
+                    self.allow_empty_selection = false;
                     self.partition_list.items =
                         Self::dual_slot_partition_items(&self.all_partitions);
                     self.focused = FocusedPanel::PartitionMenu;
@@ -240,6 +244,7 @@ impl DevicePage {
 
                 DeviceEvent::NeedCustomPartitions(items) => {
                     self.busy = false;
+                    self.allow_empty_selection = false;
                     self.partition_list.items = items
                         .into_iter()
                         .map(|(name, size)| {
@@ -253,6 +258,20 @@ impl DevicePage {
                     self.focused = FocusedPanel::PartitionMenu;
                     self.partition_list.toggled = true;
                     self.partition_list.clear_toggles();
+                }
+
+                DeviceEvent::NeedFlashOptions(options) => {
+                    self.busy = false;
+                    self.allow_empty_selection = true;
+                    self.partition_list.items = options
+                        .into_iter()
+                        .map(|(label, value, default_on)| {
+                            ListItemEntry::new(label, Some(value), None).with_toggle(default_on)
+                        })
+                        .collect();
+                    self.partition_list.state.select(Some(0));
+                    self.focused = FocusedPanel::PartitionMenu;
+                    self.partition_list.toggled = true;
                 }
 
                 DeviceEvent::NeedFile { title, directories_only, extensions } => {
@@ -395,7 +414,7 @@ impl DevicePage {
                     .filter_map(|item| item.value.clone())
                     .collect();
 
-                if names.is_empty() {
+                if names.is_empty() && !self.allow_empty_selection {
                     return;
                 }
 

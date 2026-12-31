@@ -58,6 +58,7 @@ pub enum DeviceEvent {
     NeedPartitions,
     NeedDualSlotPartitions,
     NeedCustomPartitions(Vec<(String, u64)>),
+    NeedFlashOptions(Vec<(String, String, bool)>),
     NeedFile { title: String, directories_only: bool, extensions: Option<Vec<&'static str>> },
 
     ProgressStart { total_bytes: u64, message: String },
