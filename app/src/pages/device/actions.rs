@@ -178,6 +178,7 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(FlashPartitionBothSlots),
         Box::new(ErasePartition),
         Box::new(DumpAllPartitions),
+        Box::new(DumpNvPartitions),
         Box::new(WriteAllPartitions),
         Box::new(FlashScatter),
         Box::new(ReadRpmb),
@@ -452,6 +453,73 @@ impl DeviceAction for DumpAllPartitions {
         }
 
         io.progress_finish("All partitions dumped.");
+        Ok(true)
+    }
+}
+
+pub struct DumpNvPartitions;
+
+impl DumpNvPartitions {
+    const NV_PARTITIONS: &[&str] = &[
+        "nvcfg",
+        "nvdata",
+        "nvram",
+        "protect1",
+        "protect2",
+        "proinfo",
+        "persist",
+        "otp",
+        "efuse",
+        "sec1",
+        "seccfg",
+        "frp",
+        "transec",
+    ];
+}
+
+impl DeviceAction for DumpNvPartitions {
+    fn label(&self) -> &'static str {
+        "Dump NV Partitions"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        let partitions: Vec<Partition> = dev
+            .partitions_iter()
+            .filter(|p| p.size > 0 && Self::NV_PARTITIONS.contains(&p.name.as_str()))
+            .collect();
+
+        if partitions.is_empty() {
+            anyhow::bail!("No NV partitions found on this device.");
+        }
+
+        let base_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let output_dir = base_dir.join("NV-Backup");
+        std::fs::create_dir_all(&output_dir)?;
+
+        let total_bytes: u64 = partitions.iter().map(|p| p.size).sum();
+        let mut bytes_done: u64 = 0;
+
+        io.progress_start(total_bytes, "Dumping NV partitions...");
+        let reporter = io.progress_reporter();
+
+        for partition in &partitions {
+            let output_path = output_dir.join(format!("{}.bin", partition.name));
+            let file = File::create(&output_path)?;
+            let mut writer = BufWriter::new(file);
+            let name = partition.name.clone();
+            let reporter = reporter.clone();
+
+            dev.read_partition(&partition.name, &mut writer, move |written, _total| {
+                reporter.update(bytes_done + written, Some(format!("Dumping '{name}'...")));
+            })?;
+
+            bytes_done += partition.size;
+        }
+
+        io.progress_finish("NV partitions dumped to NV-Backup.");
         Ok(true)
     }
 }
