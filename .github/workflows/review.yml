@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   clippy:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
@@ -36,13 +36,14 @@ jobs:
           fail_on_error: true
 
   rustfmt:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustfmt
-      - run: rustfmt --config-path rustfmt.toml $(find . -name '*.rs')
+      - shell: bash
+        run: rustfmt --config-path rustfmt.toml $(find . -name '*.rs')
       - uses: reviewdog/action-suggester@v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
