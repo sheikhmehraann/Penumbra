@@ -435,6 +435,21 @@ impl DeviceAction for ErasePartition {
 
 pub struct EraseFrp;
 
+fn erase_frp_partition(dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+    let Some(frp) = dev.partitions_iter().find(|p| p.name == "frp" && p.size > 0) else {
+        return Ok(false);
+    };
+
+    io.progress_start(frp.size, "Erasing FRP...");
+    let reporter = io.progress_reporter();
+    dev.erase_partition("frp", move |written, _| {
+        reporter.update(written, Some("Erasing 'frp'...".to_string()));
+    })?;
+
+    io.progress_finish("FRP erased.");
+    Ok(true)
+}
+
 impl DeviceAction for EraseFrp {
     fn changes_layout(&self) -> bool {
         true
@@ -445,17 +460,9 @@ impl DeviceAction for EraseFrp {
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
-        let Some(frp) = dev.partitions_iter().find(|p| p.name == "frp" && p.size > 0) else {
+        if !erase_frp_partition(dev, io)? {
             anyhow::bail!("Partition 'frp' not found on this device.");
-        };
-
-        io.progress_start(frp.size, "Erasing FRP...");
-        let reporter = io.progress_reporter();
-        dev.erase_partition("frp", move |written, _| {
-            reporter.update(written, Some("Erasing 'frp'...".to_string()));
-        })?;
-
-        io.progress_finish("FRP erased.");
+        }
         Ok(true)
     }
 }
@@ -567,49 +574,56 @@ impl DumpNvPartitions {
     ];
 }
 
+fn dump_nv_partitions(dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+    let partitions: Vec<Partition> = dev
+        .partitions_iter()
+        .filter(|p| p.size > 0 && DumpNvPartitions::NV_PARTITIONS.contains(&p.name.as_str()))
+        .collect();
+
+    if partitions.is_empty() {
+        return Ok(false);
+    }
+
+    let base_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let output_dir = base_dir.join("NV-Backup");
+    std::fs::create_dir_all(&output_dir)?;
+
+    let total_bytes: u64 = partitions.iter().map(|p| p.size).sum();
+    let mut bytes_done: u64 = 0;
+
+    io.progress_start(total_bytes, "Dumping NV partitions...");
+    let reporter = io.progress_reporter();
+
+    for partition in &partitions {
+        let output_path = output_dir.join(format!("{}.bin", partition.name));
+        let file = File::create(&output_path)?;
+        let mut writer = BufWriter::new(file);
+        let name = partition.name.clone();
+        let reporter = reporter.clone();
+
+        dev.read_partition(&partition.name, &mut writer, move |written, _total| {
+            reporter.update(bytes_done + written, Some(format!("Dumping '{name}'...")));
+        })?;
+
+        bytes_done += partition.size;
+    }
+
+    io.progress_finish("NV partitions dumped to NV-Backup.");
+    Ok(true)
+}
+
 impl DeviceAction for DumpNvPartitions {
     fn label(&self) -> &'static str {
         "Dump NV Partitions"
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
-        let partitions: Vec<Partition> = dev
-            .partitions_iter()
-            .filter(|p| p.size > 0 && Self::NV_PARTITIONS.contains(&p.name.as_str()))
-            .collect();
-
-        if partitions.is_empty() {
+        if !dump_nv_partitions(dev, io)? {
             anyhow::bail!("No NV partitions found on this device.");
         }
-
-        let base_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("."));
-        let output_dir = base_dir.join("NV-Backup");
-        std::fs::create_dir_all(&output_dir)?;
-
-        let total_bytes: u64 = partitions.iter().map(|p| p.size).sum();
-        let mut bytes_done: u64 = 0;
-
-        io.progress_start(total_bytes, "Dumping NV partitions...");
-        let reporter = io.progress_reporter();
-
-        for partition in &partitions {
-            let output_path = output_dir.join(format!("{}.bin", partition.name));
-            let file = File::create(&output_path)?;
-            let mut writer = BufWriter::new(file);
-            let name = partition.name.clone();
-            let reporter = reporter.clone();
-
-            dev.read_partition(&partition.name, &mut writer, move |written, _total| {
-                reporter.update(bytes_done + written, Some(format!("Dumping '{name}'...")));
-            })?;
-
-            bytes_done += partition.size;
-        }
-
-        io.progress_finish("NV partitions dumped to NV-Backup.");
         Ok(true)
     }
 }
@@ -1011,6 +1025,10 @@ impl DeviceAction for FlashTranssionFirmware {
         true
     }
 
+    fn disconnects(&self) -> bool {
+        true
+    }
+
     fn label(&self) -> &'static str {
         "Flash Transsion Firmware"
     }
@@ -1045,6 +1063,9 @@ impl DeviceAction for FlashTranssionFirmware {
             target.and_then(|name| regions.into_iter().find(|(r, _)| r == &name))
         };
 
+        io.status("Backing up NV partitions to NV-Backup...");
+        let _ = dump_nv_partitions(dev, io)?;
+
         io.status("Flashing Base firmware...");
         flash_scatter_file(dev, io, &base_scatter, "Flashing Base firmware...")?;
 
@@ -1055,7 +1076,18 @@ impl DeviceAction for FlashTranssionFirmware {
         }
 
         io.status("Wiping data (userdata & metadata)...");
-        format_data_partitions(dev, io)?;
+        if dev
+            .partitions_iter()
+            .any(|p| p.size > 0 && (p.name == "userdata" || p.name == "metadata"))
+        {
+            format_data_partitions(dev, io)?;
+        }
+
+        io.status("Resetting FRP...");
+        let _ = erase_frp_partition(dev, io)?;
+
+        io.status("Rebooting system...");
+        dev.reboot(BootMode::Normal)?;
 
         io.progress_finish("Transsion firmware flash complete.");
         Ok(true)
