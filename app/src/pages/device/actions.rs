@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use penumbra::activity::DeviceActivity;
 use penumbra::hacc::LockState;
 use penumbra::port::PortType;
-use penumbra::{Device, Partition, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage};
+use penumbra::{BootMode, Device, Partition, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage};
 
 use super::worker::{DeviceCommand, DeviceEvent};
 use crate::components::ActivityExt;
@@ -127,6 +127,9 @@ pub trait DeviceAction: Send + Sync {
     fn changes_layout(&self) -> bool {
         false
     }
+    fn disconnects(&self) -> bool {
+        false
+    }
 }
 
 pub fn actions() -> Vec<Box<dyn DeviceAction>> {
@@ -142,6 +145,7 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(EraseRpmb),
         Box::new(LockBootloader),
         Box::new(UnlockBootloader),
+        Box::new(RebootSystem),
     ]
 }
 
@@ -171,6 +175,25 @@ impl DeviceAction for LockBootloader {
         io.status("Locking bootloader...");
         dev.set_seccfg_lock_state(LockState::Lock)?;
         io.status("Bootloader locked.");
+        Ok(true)
+    }
+}
+
+pub struct RebootSystem;
+
+impl DeviceAction for RebootSystem {
+    fn label(&self) -> &'static str {
+        "Reboot System"
+    }
+
+    fn disconnects(&self) -> bool {
+        true
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        io.status("Rebooting system...");
+        dev.reboot(BootMode::Normal)?;
+        io.status("Reboot command sent.");
         Ok(true)
     }
 }

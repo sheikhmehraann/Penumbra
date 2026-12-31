@@ -224,6 +224,11 @@ fn run_worker(
                             break;
                         }
                     }
+                    Ok(true) if action.disconnects() => {
+                        let _ = event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Disconnected));
+                        let _ = event_tx.send(DeviceEvent::ActionFinished);
+                        break;
+                    }
                     Ok(true) if action.changes_layout() => {
                         // If the action changed the layout, we need to rebuild the
                         // partition list to match the device, or we risk using
