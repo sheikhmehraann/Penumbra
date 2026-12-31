@@ -198,6 +198,7 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(FlashSuperPartition),
         Box::new(WriteAllPartitions),
         Box::new(FlashScatter),
+        Box::new(FlashTranssionFirmware),
         Box::new(ReadRpmb),
         Box::new(WriteRpmb),
         Box::new(EraseRpmb),
@@ -471,33 +472,37 @@ impl DeviceAction for FormatData {
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
-        let targets: Vec<Partition> = dev
-            .partitions_iter()
-            .filter(|p| p.size > 0 && (p.name == "userdata" || p.name == "metadata"))
-            .collect();
-
-        if targets.is_empty() {
-            anyhow::bail!("Neither 'userdata' nor 'metadata' partition was found on this device.");
-        }
-
-        let total_bytes: u64 = targets.iter().map(|p| p.size).sum();
-        let mut bytes_done: u64 = 0;
-
-        io.progress_start(total_bytes, "Formatting data...");
-        let reporter = io.progress_reporter();
-
-        for partition in &targets {
-            let name = partition.name.clone();
-            let reporter = reporter.clone();
-            dev.erase_partition(&partition.name, move |written, _| {
-                reporter.update(bytes_done + written, Some(format!("Formatting '{name}'...")));
-            })?;
-            bytes_done += partition.size;
-        }
-
-        io.progress_finish("Data formatted.");
-        Ok(true)
+        format_data_partitions(dev, io)
     }
+}
+
+fn format_data_partitions(dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+    let targets: Vec<Partition> = dev
+        .partitions_iter()
+        .filter(|p| p.size > 0 && (p.name == "userdata" || p.name == "metadata"))
+        .collect();
+
+    if targets.is_empty() {
+        anyhow::bail!("Neither 'userdata' nor 'metadata' partition was found on this device.");
+    }
+
+    let total_bytes: u64 = targets.iter().map(|p| p.size).sum();
+    let mut bytes_done: u64 = 0;
+
+    io.progress_start(total_bytes, "Formatting data...");
+    let reporter = io.progress_reporter();
+
+    for partition in &targets {
+        let name = partition.name.clone();
+        let reporter = reporter.clone();
+        dev.erase_partition(&partition.name, move |written, _| {
+            reporter.update(bytes_done + written, Some(format!("Formatting '{name}'...")));
+        })?;
+        bytes_done += partition.size;
+    }
+
+    io.progress_finish("Data formatted.");
+    Ok(true)
 }
 
 pub struct DumpAllPartitions;
@@ -891,6 +896,92 @@ impl DeviceAction for EraseRpmb {
     }
 }
 
+fn flash_scatter_file(
+    dev: &mut Device<'_, PortType>,
+    io: &DeviceIo<'_>,
+    scatter: &Path,
+    status_msg: &str,
+) -> anyhow::Result<()> {
+    let scatter_content = std::fs::read_to_string(scatter)?;
+    let scatter_dir = scatter.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+
+    let files = ScatterFiles::new(scatter_dir);
+    let readers = files.clone();
+
+    let reader_source = move |file_path: &str| readers.reader(file_path);
+    let writer_sink = move |file_path: &str| files.writer(file_path);
+
+    let mut started = false;
+    let event_tx = io.event_tx.clone();
+    let activity = io.activity_handle();
+    let msg = status_msg.to_string();
+
+    let progress_callback = move |curr: u64, total: u64| {
+        if !started {
+            let _ = event_tx.send(DeviceEvent::ProgressStart {
+                total_bytes: total,
+                message: msg.clone(),
+            });
+            started = true;
+        }
+
+        let _ = event_tx.send(DeviceEvent::ProgressUpdate {
+            written: curr,
+            total: Some(total),
+            message: activity.current().detail(),
+        });
+    };
+
+    dev.flash_scatter(&scatter_content, reader_source, writer_sink, progress_callback)?;
+    Ok(())
+}
+
+fn find_scatter_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+
+    let is_scatter = |p: &Path, ext: &str| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(ext) && lower.contains("scatter") && !lower.contains("checksum")
+    };
+
+    entries
+        .iter()
+        .find(|p| is_scatter(p, ".xml"))
+        .or_else(|| entries.iter().find(|p| is_scatter(p, ".txt")))
+        .cloned()
+}
+
+fn discover_transsion_regions(rom_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut regions = Vec::new();
+    let Ok(entries) = std::fs::read_dir(rom_dir) else {
+        return regions;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.eq_ignore_ascii_case("download_agent") {
+            continue;
+        }
+        if let Some(scatter) = find_scatter_in_dir(&path) {
+            regions.push((name.to_string(), scatter));
+        }
+    }
+
+    regions.sort_by(|a, b| a.0.cmp(&b.0));
+    regions
+}
+
 pub struct FlashScatter;
 
 impl DeviceAction for FlashScatter {
@@ -907,40 +998,66 @@ impl DeviceAction for FlashScatter {
             return Ok(false);
         };
 
-        let scatter_content = std::fs::read_to_string(&scatter)?;
+        flash_scatter_file(dev, io, &scatter, "Flashing from scatter file...")?;
+        io.progress_finish("Successfully flashed from scatter file!");
+        Ok(true)
+    }
+}
 
-        let scatter_dir = scatter.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+pub struct FlashTranssionFirmware;
 
-        let files = ScatterFiles::new(scatter_dir);
-        let readers = files.clone();
+impl DeviceAction for FlashTranssionFirmware {
+    fn changes_layout(&self) -> bool {
+        true
+    }
 
-        let reader_source = move |file_path: &str| readers.reader(file_path);
-        let writer_sink = move |file_path: &str| files.writer(file_path);
+    fn label(&self) -> &'static str {
+        "Flash Transsion Firmware"
+    }
 
-        let mut started = false;
-        let event_tx = io.event_tx.clone();
-        let activity = io.activity_handle();
-
-        let progress_callback = move |curr: u64, total: u64| {
-            if !started {
-                let _ = event_tx.send(DeviceEvent::ProgressStart {
-                    total_bytes: total,
-                    message: "Flashing from scatter file...".into(),
-                });
-                started = true;
-            }
-
-            let _ = event_tx.send(DeviceEvent::ProgressUpdate {
-                written: curr,
-                total: Some(total),
-                message: activity.current().detail(),
-            });
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        let Some(rom_dir) = io.ask_file("Select Transsion ROM directory", true, None) else {
+            return Ok(false);
         };
 
-        dev.flash_scatter(&scatter_content, reader_source, writer_sink, progress_callback)?;
+        let Some(base_scatter) = find_scatter_in_dir(&rom_dir) else {
+            anyhow::bail!("No base scatter file found in '{}'.", rom_dir.display());
+        };
 
-        io.progress_finish("Successfully flashed from scatter file!");
+        let regions = discover_transsion_regions(&rom_dir);
+        let selected_region = if regions.is_empty() {
+            None
+        } else {
+            let items: Vec<(String, u64)> = regions
+                .iter()
+                .map(|(name, scatter)| {
+                    let size = std::fs::metadata(scatter.with_file_name("super.img"))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    (name.clone(), size)
+                })
+                .collect();
 
+            let Some(chosen) = io.ask_custom_partitions(items) else {
+                return Ok(false);
+            };
+            let target = chosen.into_iter().next();
+            target.and_then(|name| regions.into_iter().find(|(r, _)| r == &name))
+        };
+
+        io.status("Flashing Base firmware...");
+        flash_scatter_file(dev, io, &base_scatter, "Flashing Base firmware...")?;
+
+        if let Some((region_name, region_scatter)) = selected_region {
+            let msg = format!("Flashing {region_name} region firmware...");
+            io.status(&msg);
+            flash_scatter_file(dev, io, &region_scatter, &msg)?;
+        }
+
+        io.status("Wiping data (userdata & metadata)...");
+        format_data_partitions(dev, io)?;
+
+        io.progress_finish("Transsion firmware flash complete.");
         Ok(true)
     }
 }
