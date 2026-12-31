@@ -11,7 +11,9 @@ use std::sync::mpsc::{Receiver, Sender};
 use penumbra::activity::DeviceActivity;
 use penumbra::hacc::LockState;
 use penumbra::port::PortType;
-use penumbra::{BootMode, Device, Partition, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage, StorageType};
+use penumbra::{
+    BootMode, Device, Partition, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage, StorageKind,
+};
 
 use super::worker::{DeviceCommand, DeviceEvent};
 use crate::components::ActivityExt;
@@ -1084,10 +1086,9 @@ fn repartition_from_dir(
     let Some(storage) = dev.get_storage() else {
         return Ok(());
     };
-    let pgpt_name = match storage.storage_type() {
-        StorageType::Ufs => "PGPT_UFS",
-        StorageType::Emmc => "PGPT_EMMC",
-        _ => return Ok(()),
+    let pgpt_name = match storage {
+        StorageKind::Ufs(_) => "PGPT_UFS",
+        StorageKind::Emmc(_) => "PGPT_EMMC",
     };
     let pgpt_path = rom_dir.join(pgpt_name);
     if !pgpt_path.is_file() {
