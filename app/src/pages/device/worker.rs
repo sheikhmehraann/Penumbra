@@ -56,6 +56,7 @@ pub enum DeviceEvent {
     PartitionsChanged(Vec<Partition>),
 
     NeedPartitions,
+    NeedDualSlotPartitions,
     NeedFile { title: String, directories_only: bool, extensions: Option<Vec<&'static str>> },
 
     ProgressStart { total_bytes: u64, message: String },

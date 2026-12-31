@@ -82,6 +82,32 @@ impl<'a> DeviceIo<'a> {
         }
     }
 
+    pub fn ask_dual_slot_partitions(&self) -> anyhow::Result<Option<Vec<(String, Partition, Partition)>>> {
+        let pairs = dual_slot_pairs(self.partitions);
+        if pairs.is_empty() {
+            anyhow::bail!("No dual-slot partitions found on this device.");
+        }
+
+        let _ = self.event_tx.send(DeviceEvent::NeedDualSlotPartitions);
+        loop {
+            match self.cmd_rx.recv() {
+                Ok(DeviceCommand::PartitionsChosen(names)) if !names.is_empty() => {
+                    let resolved: Vec<(String, Partition, Partition)> = pairs
+                        .iter()
+                        .filter(|(base, _, _)| names.iter().any(|n| n == base))
+                        .cloned()
+                        .collect();
+                    if resolved.is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(resolved));
+                }
+                Ok(DeviceCommand::Cancel) | Err(_) => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+
     pub fn get_image_size(path: &Path, partition: &Partition) -> anyhow::Result<u64> {
         let size = std::fs::metadata(path)?.len();
 
@@ -132,10 +158,24 @@ pub trait DeviceAction: Send + Sync {
     }
 }
 
+pub fn dual_slot_pairs(partitions: &[Partition]) -> Vec<(String, Partition, Partition)> {
+    partitions
+        .iter()
+        .filter(|p| p.size > 0)
+        .filter_map(|part_a| {
+            let base = part_a.name.strip_suffix("_a")?;
+            let b_name = format!("{base}_b");
+            let part_b = partitions.iter().find(|p| p.name == b_name && p.size > 0)?;
+            Some((base.to_string(), part_a.clone(), part_b.clone()))
+        })
+        .collect()
+}
+
 pub fn actions() -> Vec<Box<dyn DeviceAction>> {
     vec![
         Box::new(ReadPartition),
         Box::new(WritePartition),
+        Box::new(FlashPartitionBothSlots),
         Box::new(ErasePartition),
         Box::new(DumpAllPartitions),
         Box::new(WriteAllPartitions),
@@ -202,7 +242,7 @@ pub struct ReadPartition;
 
 impl DeviceAction for ReadPartition {
     fn label(&self) -> &'static str {
-        "Read Partition"
+        "Dump Partition"
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
@@ -215,7 +255,7 @@ impl DeviceAction for ReadPartition {
         let total_bytes: u64 = partitions.iter().map(|p| p.size).sum();
         let mut bytes_done: u64 = 0;
 
-        io.progress_start(total_bytes, "Reading partitions...");
+        io.progress_start(total_bytes, "Dumping partitions...");
         let reporter = io.progress_reporter();
 
         for partition in &partitions {
@@ -226,13 +266,13 @@ impl DeviceAction for ReadPartition {
             let reporter = reporter.clone();
 
             dev.read_partition(&partition.name, &mut writer, move |written, _total| {
-                reporter.update(bytes_done + written, Some(format!("Reading '{name}'...")));
+                reporter.update(bytes_done + written, Some(format!("Dumping '{name}'...")));
             })?;
 
             bytes_done += partition.size;
         }
 
-        io.progress_finish("Partition read complete.");
+        io.progress_finish("Partition dump complete.");
         Ok(true)
     }
 }
@@ -245,7 +285,7 @@ impl DeviceAction for WritePartition {
     }
 
     fn label(&self) -> &'static str {
-        "Write Partition"
+        "Flash Partition"
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
@@ -266,7 +306,7 @@ impl DeviceAction for WritePartition {
         let total_bytes: u64 = to_write.iter().map(|(.., size)| size).sum();
         let mut bytes_done: u64 = 0;
 
-        io.progress_start(total_bytes, "Writing partitions...");
+        io.progress_start(total_bytes, "Flashing partitions...");
         let reporter = io.progress_reporter();
 
         for (partition, path, size) in &to_write {
@@ -282,7 +322,58 @@ impl DeviceAction for WritePartition {
             bytes_done += size;
         }
 
-        io.progress_finish("Partition write complete.");
+        io.progress_finish("Partition flash complete.");
+        Ok(true)
+    }
+}
+
+pub struct FlashPartitionBothSlots;
+
+impl DeviceAction for FlashPartitionBothSlots {
+    fn changes_layout(&self) -> bool {
+        true
+    }
+
+    fn label(&self) -> &'static str {
+        "Flash Partition (Both Slots)"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        let Some(selected) = io.ask_dual_slot_partitions()? else { return Ok(false) };
+
+        let mut to_flash: Vec<(Partition, u64, Partition, u64, PathBuf)> =
+            Vec::with_capacity(selected.len());
+        for (base, part_a, part_b) in selected {
+            let title = format!("Select image for '{base}' (both slots)");
+            let Some(path) = io.ask_file(title, false, None) else { return Ok(false) };
+
+            let size_a = DeviceIo::get_image_size(&path, &part_a)?;
+            let size_b = DeviceIo::get_image_size(&path, &part_b)?;
+            to_flash.push((part_a, size_a, part_b, size_b, path));
+        }
+
+        let total_bytes: u64 = to_flash.iter().map(|(_, sa, _, sb, _)| sa + sb).sum();
+        let mut bytes_done: u64 = 0;
+
+        io.progress_start(total_bytes, "Flashing dual-slot partitions...");
+        let reporter = io.progress_reporter();
+
+        for (part_a, size_a, part_b, size_b, path) in &to_flash {
+            for (partition, size) in [(part_a, *size_a), (part_b, *size_b)] {
+                let file = File::open(path)?;
+                let mut reader = BufReader::new(file);
+                let name = partition.name.clone();
+                let reporter = reporter.clone();
+
+                dev.write_partition(&partition.name, size, &mut reader, move |written, _total| {
+                    reporter.update(bytes_done + written, Some(format!("Flashing '{name}'...")));
+                })?;
+
+                bytes_done += size;
+            }
+        }
+
+        io.progress_finish("Dual-slot flash complete.");
         Ok(true)
     }
 }
@@ -373,7 +464,7 @@ impl DeviceAction for WriteAllPartitions {
     }
 
     fn label(&self) -> &'static str {
-        "Write all partitions"
+        "Flash all partitions"
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {

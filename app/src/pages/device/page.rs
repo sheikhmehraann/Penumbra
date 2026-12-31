@@ -63,6 +63,7 @@ pub struct DevicePage {
     stars: Stars,
     progress_bar: ProgressBar,
     menu: SelectableList,
+    all_partitions: Vec<Partition>,
     partition_list: SelectableList,
     explorer: Option<FileExplorer>,
     current_time: String,
@@ -117,6 +118,7 @@ impl DevicePage {
             progress_bar: ProgressBar::new(),
             current_time: Self::now(),
             menu,
+            all_partitions: Vec::new(),
             partition_list,
             explorer: None,
             focused: FocusedPanel::Menu,
@@ -160,6 +162,19 @@ impl DevicePage {
             .collect()
     }
 
+    fn dual_slot_partition_items(partitions: &[Partition]) -> Vec<ListItemEntry> {
+        super::actions::dual_slot_pairs(partitions)
+            .into_iter()
+            .map(|(base, part_a, _)| {
+                ListItemEntry::new(
+                    format!("{} (a/b, {})", base, human_bytes(part_a.size as f64)),
+                    Some(base),
+                    None,
+                )
+            })
+            .collect()
+    }
+
     fn send(&self, cmd: DeviceCommand) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(cmd);
@@ -173,6 +188,8 @@ impl DevicePage {
         self.activity = Activity::Idle;
         self.progress_bar.reset();
         self.explorer = None;
+        self.all_partitions.clear();
+        self.partition_list.items.clear();
         self.focused = FocusedPanel::Menu;
         self.busy = false;
         self.header_status = None;
@@ -193,17 +210,29 @@ impl DevicePage {
 
                 DeviceEvent::Connected { devinfo, partitions } => {
                     self.devinfo = Some(devinfo);
-                    self.partition_list.items = Self::partition_items(&partitions);
+                    self.all_partitions = partitions;
+                    self.partition_list.items = Self::partition_items(&self.all_partitions);
                 }
 
                 DeviceEvent::PartitionsChanged(partitions) => {
-                    self.partition_list.items = Self::partition_items(&partitions);
+                    self.all_partitions = partitions;
+                    self.partition_list.items = Self::partition_items(&self.all_partitions);
                     let steps = self.partition_list.selected_index().unwrap_or(0).abs_diff(0);
                     self.partition_list.previous_by(steps);
                 }
 
                 DeviceEvent::NeedPartitions => {
                     self.busy = false;
+                    self.partition_list.items = Self::partition_items(&self.all_partitions);
+                    self.focused = FocusedPanel::PartitionMenu;
+                    self.partition_list.toggled = true;
+                    self.partition_list.clear_toggles();
+                }
+
+                DeviceEvent::NeedDualSlotPartitions => {
+                    self.busy = false;
+                    self.partition_list.items =
+                        Self::dual_slot_partition_items(&self.all_partitions);
                     self.focused = FocusedPanel::PartitionMenu;
                     self.partition_list.toggled = true;
                     self.partition_list.clear_toggles();
@@ -270,6 +299,7 @@ impl DevicePage {
                     self.busy = false;
                     self.focused = FocusedPanel::Menu;
                     self.partition_list.toggled = false;
+                    self.partition_list.items = Self::partition_items(&self.all_partitions);
                 }
 
                 DeviceEvent::Fatal(msg) => {
@@ -334,6 +364,7 @@ impl DevicePage {
             KeyCode::Esc => {
                 self.partition_list.toggled = false;
                 self.partition_list.clear_toggles();
+                self.partition_list.items = Self::partition_items(&self.all_partitions);
                 self.focused = FocusedPanel::Menu;
                 self.send(DeviceCommand::Cancel);
             }
