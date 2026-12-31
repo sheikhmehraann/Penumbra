@@ -59,19 +59,33 @@ pub fn patch_boot_to(da: &mut [u8], analyzer: &Analyzer) -> Result<()> {
         return Ok(());
     }
 
-    let Some(rsc) = analyzer.fn_from_str("RSC file") else {
-        warn!("Could not find RSC function to inject Ext-Loader!");
+    let payload = get_v6_payload(EXT_LOADER, analyzer.arch().is_arm64());
+
+    if let Some(rsc) = analyzer.fn_from_str("RSC file") {
+        debug!("Injecting Ext-Loader to DA2 at offset 0x{rsc:X}");
+        patch(da, rsc, payload)?;
+        patch_pattern_bytes(da, b"CMD:SET-RSC\0", b"CMD:BOOT-TO\0")?;
+        info!("Injected Ext-Loader to DA2 successfully.");
         return Ok(());
-    };
+    }
 
-    debug!("Injecting Ext-Loader to DA2 at offset 0x{rsc:X}");
+    if let Some(debug_ufs_off) = find_cmd_handler(analyzer, "CMD:DEBUG:UFS\0") {
+        debug!("Injecting Ext-Loader to DA2 (CMD:DEBUG:UFS) at offset 0x{debug_ufs_off:X}");
+        patch(da, debug_ufs_off, payload)?;
+        patch_pattern_bytes(da, b"CMD:DEBUG:UFS\0", b"CMD:BOOT-TO\0\0\0")?;
+        info!("Injected Ext-Loader to DA2 successfully.");
+        return Ok(());
+    }
 
-    patch(da, rsc, get_v6_payload(EXT_LOADER, analyzer.arch().is_arm64()))?;
-    patch_pattern_bytes(da, b"CMD:SET-RSC\0", b"CMD:BOOT-TO\0")?;
-
-    info!("Injected Ext-Loader to DA2 successfully.");
-
+    warn!("Could not find RSC or fallback command to inject Ext-Loader!");
     Ok(())
+}
+
+fn find_cmd_handler(analyzer: &Analyzer, cmd_name: &str) -> Option<usize> {
+    let xref = analyzer.str_xref(cmd_name)?;
+    let call = analyzer.insns(xref..xref + 0x20).find(|insn| insn.call_target().is_some())?;
+    let handler_va = analyzer.reg_at(&call, 2)?;
+    analyzer.va_to_off(handler_va)
 }
 
 fn patch_security(da: &mut [u8], analyzer: &Analyzer) -> Result<()> {
