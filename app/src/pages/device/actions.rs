@@ -108,6 +108,19 @@ impl<'a> DeviceIo<'a> {
         }
     }
 
+    pub fn ask_custom_partitions(&self, items: Vec<(String, u64)>) -> Option<Vec<String>> {
+        let _ = self.event_tx.send(DeviceEvent::NeedCustomPartitions(items));
+        loop {
+            match self.cmd_rx.recv() {
+                Ok(DeviceCommand::PartitionsChosen(names)) if !names.is_empty() => {
+                    return Some(names);
+                }
+                Ok(DeviceCommand::Cancel) | Err(_) => return None,
+                _ => {}
+            }
+        }
+    }
+
     pub fn get_image_size(path: &Path, partition: &Partition) -> anyhow::Result<u64> {
         let size = std::fs::metadata(path)?.len();
 
@@ -179,6 +192,8 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(ErasePartition),
         Box::new(DumpAllPartitions),
         Box::new(DumpNvPartitions),
+        Box::new(DumpSuperPartition),
+        Box::new(FlashSuperPartition),
         Box::new(WriteAllPartitions),
         Box::new(FlashScatter),
         Box::new(ReadRpmb),
@@ -520,6 +535,125 @@ impl DeviceAction for DumpNvPartitions {
         }
 
         io.progress_finish("NV partitions dumped to NV-Backup.");
+        Ok(true)
+    }
+}
+
+pub struct DumpSuperPartition;
+
+impl DeviceAction for DumpSuperPartition {
+    fn label(&self) -> &'static str {
+        "Dump Super Partition"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        use super::super_lp::{dump_logical_partition, read_super_partitions};
+
+        io.status("Reading super partition metadata...");
+        let (super_part, section, lp_parts) = read_super_partitions(dev)?;
+
+        let items: Vec<(String, u64)> = lp_parts.iter().map(|p| (p.name.clone(), p.size)).collect();
+        let Some(chosen) = io.ask_custom_partitions(items) else { return Ok(false) };
+
+        let selected: Vec<_> = lp_parts
+            .into_iter()
+            .filter(|p| chosen.iter().any(|n| n == &p.name))
+            .collect();
+        if selected.is_empty() {
+            return Ok(false);
+        }
+
+        let Some(output_dir) = io.ask_file("Output directory for super images", true, None) else {
+            return Ok(false);
+        };
+
+        let total_bytes: u64 = selected.iter().map(|p| p.size).sum();
+        let mut bytes_done: u64 = 0;
+
+        io.progress_start(total_bytes, "Dumping super partitions...");
+        let reporter = io.progress_reporter();
+
+        for lp_part in &selected {
+            let output_path = output_dir.join(format!("{}.img", lp_part.name));
+            dump_logical_partition(
+                dev,
+                section,
+                super_part.address,
+                lp_part,
+                &output_path,
+                bytes_done,
+                &reporter,
+            )?;
+            bytes_done += lp_part.size;
+        }
+
+        io.progress_finish("Super partition dump complete.");
+        Ok(true)
+    }
+}
+
+pub struct FlashSuperPartition;
+
+impl DeviceAction for FlashSuperPartition {
+    fn label(&self) -> &'static str {
+        "Flash Super Partition"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        use super::super_lp::{
+            flash_logical_partition, logical_image_size, read_super_partitions,
+        };
+
+        io.status("Reading super partition metadata...");
+        let (super_part, section, lp_parts) = read_super_partitions(dev)?;
+
+        let items: Vec<(String, u64)> = lp_parts.iter().map(|p| (p.name.clone(), p.size)).collect();
+        let Some(chosen) = io.ask_custom_partitions(items) else { return Ok(false) };
+
+        let selected: Vec<_> = lp_parts
+            .into_iter()
+            .filter(|p| chosen.iter().any(|n| n == &p.name))
+            .collect();
+        if selected.is_empty() {
+            return Ok(false);
+        }
+
+        let mut to_flash = Vec::with_capacity(selected.len());
+        for lp_part in selected {
+            let title = format!("Select image for '{}'", lp_part.name);
+            let Some(path) = io.ask_file(title, false, None) else { return Ok(false) };
+            let img_size = logical_image_size(&path)?;
+            if img_size > lp_part.size {
+                anyhow::bail!(
+                    "Image '{}' ({img_size} bytes) exceeds logical partition '{}' ({} bytes).",
+                    path.display(),
+                    lp_part.name,
+                    lp_part.size
+                );
+            }
+            to_flash.push((lp_part, path, img_size));
+        }
+
+        let total_bytes: u64 = to_flash.iter().map(|(_, _, sz)| sz).sum();
+        let mut bytes_done: u64 = 0;
+
+        io.progress_start(total_bytes, "Flashing super partitions...");
+        let reporter = io.progress_reporter();
+
+        for (lp_part, path, img_size) in &to_flash {
+            flash_logical_partition(
+                dev,
+                section,
+                super_part.address,
+                lp_part,
+                path,
+                *img_size,
+                &mut bytes_done,
+                &reporter,
+            )?;
+        }
+
+        io.progress_finish("Super partition flash complete.");
         Ok(true)
     }
 }

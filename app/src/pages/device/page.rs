@@ -238,6 +238,23 @@ impl DevicePage {
                     self.partition_list.clear_toggles();
                 }
 
+                DeviceEvent::NeedCustomPartitions(items) => {
+                    self.busy = false;
+                    self.partition_list.items = items
+                        .into_iter()
+                        .map(|(name, size)| {
+                            ListItemEntry::new(
+                                format!("{} ({})", name, human_bytes(size as f64)),
+                                Some(name),
+                                None,
+                            )
+                        })
+                        .collect();
+                    self.focused = FocusedPanel::PartitionMenu;
+                    self.partition_list.toggled = true;
+                    self.partition_list.clear_toggles();
+                }
+
                 DeviceEvent::NeedFile { title, directories_only, extensions } => {
                     self.explorer_dirs_only = directories_only;
                     let explorer = FileExplorer::new(title).map(|explorer| {
