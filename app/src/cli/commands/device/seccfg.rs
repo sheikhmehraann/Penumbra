@@ -6,7 +6,6 @@
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use log::info;
-use penumbra::error::{Error as PenumbraCrateError, PenumbraError};
 use penumbra::hacc::LockState;
 use penumbra::{Device, MtkPort};
 
@@ -52,12 +51,6 @@ impl DeviceCommand for SeccfgArgs {
         info!("{verb} seccfg...");
         dev.set_seccfg_lock_state(target_state)?;
         info!("{past} seccfg!");
-
-        match dev.set_rpmb_lock_state(target_state) {
-            Ok(()) => info!("{past} RPMB lock state!"),
-            Err(PenumbraCrateError::Penumbra(PenumbraError::RpmbLockStateNotSupported)) => {}
-            Err(err) => return Err(err.into()),
-        }
 
         Ok(())
     }

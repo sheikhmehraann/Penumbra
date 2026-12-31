@@ -155,13 +155,6 @@ impl DeviceAction for UnlockBootloader {
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
         io.status("Unlocking bootloader...");
         dev.set_seccfg_lock_state(LockState::Unlock)?;
-        match dev.set_rpmb_lock_state(LockState::Unlock) {
-            Ok(())
-            | Err(penumbra::error::Error::Penumbra(
-                penumbra::error::PenumbraError::RpmbLockStateNotSupported,
-            )) => {}
-            Err(err) => return Err(err.into()),
-        }
         io.status("Bootloader unlocked.");
         Ok(true)
     }
@@ -177,13 +170,6 @@ impl DeviceAction for LockBootloader {
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
         io.status("Locking bootloader...");
         dev.set_seccfg_lock_state(LockState::Lock)?;
-        match dev.set_rpmb_lock_state(LockState::Lock) {
-            Ok(())
-            | Err(penumbra::error::Error::Penumbra(
-                penumbra::error::PenumbraError::RpmbLockStateNotSupported,
-            )) => {}
-            Err(err) => return Err(err.into()),
-        }
         io.status("Bootloader locked.");
         Ok(true)
     }
