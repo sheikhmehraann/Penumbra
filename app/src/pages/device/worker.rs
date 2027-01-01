@@ -164,6 +164,7 @@ fn run_worker(
     let mut dev: Device<'_, PortType> = match builder.build() {
         Ok(dev) => dev,
         Err(e) => {
+            log::error!("Failed to build device: {e}");
             let _ = event_tx.send(DeviceEvent::Error(format!("Failed to build device: {e}")));
             let _ = event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Disconnected));
             return;
@@ -171,12 +172,14 @@ fn run_worker(
     };
 
     if let Err(e) = dev.init() {
+        log::error!("Init failed: {e}");
         let _ = event_tx.send(DeviceEvent::Error(format!("Init failed: {e}")));
         let _ = event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Disconnected));
         return;
     }
 
     if let Err(e) = dev.enter_da_mode() {
+        log::error!("Entering DA mode failed: {e}");
         let _ = event_tx.send(DeviceEvent::Error(format!("Entering DA mode failed: {e}")));
         let _ = event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Disconnected));
         return;
@@ -186,6 +189,7 @@ fn run_worker(
     let devinfo = dev.devinfo().data();
 
     let conn_type = dev.get_connection_type();
+    log::info!("Connected ({conn_type:?}), partitions={}", partitions.len());
     let _ = event_tx.send(DeviceEvent::Connected { devinfo, partitions: partitions.clone() });
     let _ = event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Connected(conn_type)));
 
@@ -210,10 +214,12 @@ fn run_worker(
         match cmd {
             DeviceCommand::RunAction(idx) => {
                 let Some(action) = registry.get(idx) else {
+                    log::error!("Unknown action index {idx}");
                     let _ = event_tx.send(DeviceEvent::Error("Unknown action".into()));
                     continue;
                 };
 
+                log::info!("Running action: {}", action.label());
                 let result = {
                     let io = DeviceIo::new(&event_tx, &cmd_rx, &partitions, &activity, &params);
                     action.run(&mut dev, &io)
@@ -221,6 +227,7 @@ fn run_worker(
 
                 match result {
                     Err(e) => {
+                        log::error!("Action '{}' failed: {e}", action.label());
                         let lost = !params.device_present();
                         let _ = event_tx.send(DeviceEvent::Error(e.to_string()));
 

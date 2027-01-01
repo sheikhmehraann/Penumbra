@@ -76,8 +76,20 @@ pub fn init_logger(tui_mode: bool, verbose: bool) {
     });
 
     builder.filter_level(LevelFilter::Trace);
-    builder.filter_module("nusb", LevelFilter::Off);
 
     builder.target(env_logger::Target::Stdout);
     builder.init();
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("Panic: {info}");
+        default_hook(info);
+    }));
+
+    log::info!(
+        "Deep logging initialized (os={}, arch={}, version={})",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION")
+    );
 }
