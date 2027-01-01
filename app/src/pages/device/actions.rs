@@ -167,6 +167,17 @@ impl<'a> DeviceIo<'a> {
             }
         }
     }
+
+    pub fn ask_imei_pair(&self) -> Option<(String, String)> {
+        let _ = self.event_tx.send(DeviceEvent::NeedImeiInput);
+        loop {
+            match self.cmd_rx.recv() {
+                Ok(DeviceCommand::ImeiChosen { imei1, imei2 }) => return Some((imei1, imei2)),
+                Ok(DeviceCommand::Cancel) | Err(_) => return None,
+                _ => {}
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -224,6 +235,11 @@ pub fn actions() -> Vec<Box<dyn DeviceAction>> {
         Box::new(EraseRpmb),
         Box::new(LockBootloader),
         Box::new(UnlockBootloader),
+        Box::new(VendorBootPatch),
+        Box::new(AntiCrackPatch),
+        Box::new(VbmetaEnableDisable),
+        Box::new(WriteImei),
+        Box::new(RebootMetaMode),
         Box::new(RebootSystem),
     ]
 }
@@ -1598,5 +1614,140 @@ impl DeviceAction for FlashTranssionFirmware {
 
         io.progress_finish("Transsion firmware flash complete.");
         Ok(true)
+    }
+}
+
+pub struct RebootMetaMode;
+
+impl DeviceAction for RebootMetaMode {
+    fn disconnects(&self) -> bool {
+        true
+    }
+
+    fn label(&self) -> &'static str {
+        "Reboot META Mode"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        io.status("Rebooting into META mode...");
+        dev.reboot(BootMode::Meta)?;
+        io.progress_finish("Device rebooting into META mode.");
+        Ok(true)
+    }
+}
+
+pub struct VendorBootPatch;
+
+impl DeviceAction for VendorBootPatch {
+    fn label(&self) -> &'static str {
+        "Vendor_boot Patcher (Active Slot)"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        io.status("Patching vendor_boot on active slot...");
+        let summary = super::patchers::patch_vendor_boot_active_slot(dev)?;
+        io.progress_finish(summary);
+        Ok(true)
+    }
+}
+
+pub struct AntiCrackPatch;
+
+impl DeviceAction for AntiCrackPatch {
+    fn label(&self) -> &'static str {
+        "AntiCrack Patch (Active Slot)"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        io.status("Patching AntiCrack P7 on active slot...");
+        let summary = super::patchers::patch_anticrack_active_slot(dev)?;
+        io.progress_finish(summary);
+        Ok(true)
+    }
+}
+
+pub struct VbmetaEnableDisable;
+
+impl DeviceAction for VbmetaEnableDisable {
+    fn label(&self) -> &'static str {
+        "Vbmeta Enable / Disable (Active Slot)"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        let items = vec![
+            ("Disable Vbmeta".to_string(), 0),
+            ("Enable Vbmeta".to_string(), 0),
+        ];
+        let Some(chosen) = io.ask_custom_partitions(items) else {
+            return Ok(false);
+        };
+        let disable = chosen.first().is_some_and(|s| s == "Disable Vbmeta");
+        let verb = if disable { "Disabling" } else { "Enabling" };
+        io.status(format!("{verb} vbmeta on active slot..."));
+        let patched = super::patchers::patch_vbmeta_active_slot(dev, disable)?;
+        io.progress_finish(format!("Updated: {}", patched.join(", ")));
+        Ok(true)
+    }
+}
+
+pub struct WriteImei;
+
+impl DeviceAction for WriteImei {
+    fn disconnects(&self) -> bool {
+        true
+    }
+
+    fn label(&self) -> &'static str {
+        "Write IMEI (META Mode)"
+    }
+
+    fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
+        let Some((imei1, imei2)) = io.ask_imei_pair() else {
+            return Ok(false);
+        };
+        if imei1.trim().is_empty() && imei2.trim().is_empty() {
+            anyhow::bail!("Enter at least IMEI 1 or IMEI 2.");
+        }
+        if !imei1.trim().is_empty() {
+            penumbra::meta::encode_imei_bcd(&imei1)?;
+        }
+        if !imei2.trim().is_empty() {
+            penumbra::meta::encode_imei_bcd(&imei2)?;
+        }
+
+        io.status("Backing up NV partitions to NV-Backup...");
+        let _ = dump_nv_partitions(dev, io)?;
+
+        io.status("Rebooting into META mode...");
+        dev.reboot(BootMode::Meta)?;
+
+        io.status("Waiting for META USB VCOM port...");
+        let port_name = penumbra::meta::wait_for_meta_port(std::time::Duration::from_secs(30))?;
+
+        io.status(format!("Connecting META session on {port_name}..."));
+        let mut session = penumbra::meta::MetaSession::open(&port_name)?;
+        session.ping()?;
+
+        let mut last_err = None;
+        for file_idx in [1u16, 2, 0] {
+            match session.read_nvram(file_idx, 1) {
+                Ok(mut record) => {
+                    penumbra::meta::patch_imei_record(
+                        &mut record,
+                        Some(imei1.as_str()),
+                        Some(imei2.as_str()),
+                    )?;
+                    session.write_nvram(file_idx, 1, &record)?;
+                    let _ = session.power_off();
+                    io.progress_finish("IMEI written via META mode.");
+                    return Ok(true);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("Failed to write IMEI via META")))
     }
 }

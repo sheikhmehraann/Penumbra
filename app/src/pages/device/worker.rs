@@ -47,6 +47,7 @@ pub enum DeviceCommand {
     RunAction(usize),
     PartitionsChosen(Vec<String>),
     FileChosen(PathBuf),
+    ImeiChosen { imei1: String, imei2: String },
     Cancel,
     Shutdown,
 }
@@ -61,6 +62,7 @@ pub enum DeviceEvent {
     NeedCustomPartitions(Vec<(String, u64)>),
     NeedFlashOptions(Vec<(String, String, bool)>),
     NeedFile { title: String, directories_only: bool, extensions: Option<Vec<&'static str>> },
+    NeedImeiInput,
 
     ProgressStart { total_bytes: u64, message: String },
     ProgressUpdate { written: u64, total: Option<u64>, message: Option<String> },

@@ -66,6 +66,7 @@ pub struct DevicePage {
     all_partitions: Vec<Partition>,
     partition_list: SelectableList,
     explorer: Option<FileExplorer>,
+    imei_modal: Option<(String, String, usize)>,
     current_time: String,
 
     focused: FocusedPanel,
@@ -122,6 +123,7 @@ impl DevicePage {
             all_partitions: Vec::new(),
             partition_list,
             explorer: None,
+            imei_modal: None,
             focused: FocusedPanel::Menu,
             reconnect: true,
             busy: false,
@@ -272,6 +274,11 @@ impl DevicePage {
                     self.partition_list.state.select(Some(0));
                     self.focused = FocusedPanel::PartitionMenu;
                     self.partition_list.toggled = true;
+                }
+
+                DeviceEvent::NeedImeiInput => {
+                    self.busy = false;
+                    self.imei_modal = Some((String::new(), String::new(), 0));
                 }
 
                 DeviceEvent::NeedFile { title, directories_only, extensions } => {
@@ -671,11 +678,66 @@ impl Page for DevicePage {
             Clear.render(popup_area, buf);
             explorer.render(popup_area, buf, &ctx.theme);
         }
+
+        if let Some((imei1, imei2, field)) = &self.imei_modal {
+            let popup_area = area.centered_pct(55, 32);
+            let buf = frame.buffer_mut();
+            Clear.render(popup_area, buf);
+            let block = Block::default()
+                .title(" Write IMEI (Leave blank to keep slot unchanged) ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ctx.theme.accent));
+            let f1_prefix = if *field == 0 { ">> " } else { "   " };
+            let f2_prefix = if *field == 1 { ">> " } else { "   " };
+            let text = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(format!("{f1_prefix}IMEI 1: {imei1}")),
+                Line::from(format!("{f2_prefix}IMEI 2: {imei2}")),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " [Tab] Switch Slot   [Enter] Write   [Esc] Cancel",
+                    Style::default().fg(ctx.theme.muted),
+                )),
+            ])
+            .block(block);
+            frame.render_widget(text, popup_area);
+        }
     }
 
     fn handle_input(&mut self, ctx: &mut AppCtx, key: KeyEvent) {
         #[cfg(target_os = "windows")]
         if key.kind != KeyEventKind::Press {
+            return;
+        }
+
+        if let Some((imei1, imei2, field)) = &mut self.imei_modal {
+            match key.code {
+                KeyCode::Tab | KeyCode::Up | KeyCode::Down => {
+                    *field = if *field == 0 { 1 } else { 0 };
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() => {
+                    let target = if *field == 0 { imei1 } else { imei2 };
+                    if target.len() < 15 {
+                        target.push(c);
+                    }
+                }
+                KeyCode::Backspace => {
+                    let target = if *field == 0 { imei1 } else { imei2 };
+                    target.pop();
+                }
+                KeyCode::Enter => {
+                    let (i1, i2) = (imei1.clone(), imei2.clone());
+                    self.imei_modal = None;
+                    self.busy = true;
+                    self.send(DeviceCommand::ImeiChosen { imei1: i1, imei2: i2 });
+                }
+                KeyCode::Esc => {
+                    self.imei_modal = None;
+                    self.send(DeviceCommand::Cancel);
+                }
+                _ => {}
+            }
             return;
         }
 
