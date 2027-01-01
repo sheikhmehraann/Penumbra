@@ -3,17 +3,19 @@
     SPDX-FileCopyrightText: 2026 Shomy
 */
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 
 use penumbra::activity::DeviceActivity;
+use penumbra::da::ScatterFile;
 use penumbra::hacc::LockState;
 use penumbra::port::{ConnectionType, PortBackend, PortType};
 use penumbra::{
     BootMode, Device, MtkPort, Partition, PlProtocol, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage,
-    StorageKind,
+    StorageKind, StorageType,
 };
 
 use super::worker::{ConnectParams, DeviceCommand, DeviceEvent, DeviceStatus};
@@ -928,16 +930,14 @@ impl DeviceAction for EraseRpmb {
     }
 }
 
-fn flash_scatter_file(
+fn flash_scatter_content(
     dev: &mut Device<'_, PortType>,
     io: &DeviceIo<'_>,
-    scatter: &Path,
+    scatter_dir: &Path,
+    scatter_content: &str,
     status_msg: &str,
 ) -> anyhow::Result<()> {
-    let scatter_content = std::fs::read_to_string(scatter)?;
-    let scatter_dir = scatter.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-
-    let files = ScatterFiles::new(scatter_dir);
+    let files = ScatterFiles::new(scatter_dir.to_path_buf());
     let readers = files.clone();
 
     let reader_source = move |file_path: &str| readers.reader(file_path);
@@ -964,8 +964,19 @@ fn flash_scatter_file(
         });
     };
 
-    dev.flash_scatter(&scatter_content, reader_source, writer_sink, progress_callback)?;
+    dev.flash_scatter(scatter_content, reader_source, writer_sink, progress_callback)?;
     Ok(())
+}
+
+fn flash_scatter_file(
+    dev: &mut Device<'_, PortType>,
+    io: &DeviceIo<'_>,
+    scatter: &Path,
+    status_msg: &str,
+) -> anyhow::Result<()> {
+    let scatter_content = std::fs::read_to_string(scatter)?;
+    let scatter_dir = scatter.parent().unwrap_or_else(|| Path::new(""));
+    flash_scatter_content(dev, io, scatter_dir, &scatter_content, status_msg)
 }
 
 fn find_scatter_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -1163,6 +1174,149 @@ fn detect_region_code(rom_dir: &Path) -> Option<String> {
     None
 }
 
+fn parse_scatter_for_validation(path: &Path, content: &str) -> anyhow::Result<ScatterFile> {
+    let is_xml = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+
+    if is_xml {
+        Ok(ScatterFile::from_xml(content)?)
+    } else {
+        Ok(ScatterFile::from_yaml(content)?)
+    }
+}
+
+fn active_storage_type(dev: &mut Device<'_, PortType>) -> Option<StorageType> {
+    match dev.get_storage()? {
+        StorageKind::Ufs(_) => Some(StorageType::Ufs),
+        StorageKind::Emmc(_) => Some(StorageType::Emmc),
+    }
+}
+
+fn validate_scatter_images(
+    scatter_path: &Path,
+    scatter: &ScatterFile,
+    storage: Option<StorageType>,
+    skip_names: &HashSet<String>,
+) -> anyhow::Result<()> {
+    let scatter_dir = scatter_path.parent().unwrap_or_else(|| Path::new(""));
+    let entries: Vec<_> = match storage {
+        Some(st) => scatter.partitions_by_storage(st),
+        None => scatter.partitions().iter().collect(),
+    };
+
+    for entry in entries {
+        if !entry.download || skip_names.contains(&entry.part.name) {
+            continue;
+        }
+        let Some(ref rel) = entry.path else {
+            continue;
+        };
+        let resolved = scatter_dir.join(rel);
+        if !resolved.is_file() {
+            anyhow::bail!(
+                "Required scatter image missing for '{}': {}",
+                entry.part.name,
+                resolved.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn disable_overridden_xml_downloads(xml: &str, overrides: &HashSet<String>) -> String {
+    if overrides.is_empty() {
+        return xml.to_string();
+    }
+
+    let mut out = String::with_capacity(xml.len());
+    let mut current_part: Option<String> = None;
+
+    for line in xml.split_inclusive('\n') {
+        if let Some(start) = line.find("<partition_name>")
+            && let Some(end) = line[start + 16..].find("</partition_name>")
+        {
+            current_part = Some(line[start + 16..start + 16 + end].trim().to_string());
+        }
+
+        if let Some(ref name) = current_part
+            && overrides.contains(name)
+            && line.contains("<is_download>true</is_download>")
+        {
+            out.push_str(&line.replace("<is_download>true</is_download>", "<is_download>false</is_download>"));
+            continue;
+        }
+
+        if line.contains("</partition_index>") {
+            current_part = None;
+        }
+
+        out.push_str(line);
+    }
+
+    out
+}
+
+fn parse_version_csv(rom_dir: &Path) -> (Option<PathBuf>, Vec<(String, PathBuf)>) {
+    let csv_path = rom_dir.join("version.csv");
+    let Ok(csv) = std::fs::read_to_string(&csv_path) else {
+        return (None, Vec::new());
+    };
+
+    let mut base_scatter = None;
+    let mut regions = Vec::new();
+
+    for (idx, line) in csv.lines().enumerate() {
+        if idx == 0 || line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let ver_id = cols[0].trim();
+        let ver_text = cols[1].trim();
+        let scatter_rel = cols[4].trim().replace('\\', "/");
+        if ver_text.is_empty() || scatter_rel.is_empty() {
+            continue;
+        }
+
+        let candidate = rom_dir.join(&scatter_rel);
+        if ver_text.eq_ignore_ascii_case("Base") || ver_id == "0" {
+            if candidate.is_file() {
+                base_scatter = Some(candidate);
+            }
+        } else if candidate.is_file() {
+            regions.push((ver_text.to_string(), candidate));
+        } else if let Some(found) = find_scatter_in_dir(&rom_dir.join(ver_text)) {
+            regions.push((ver_text.to_string(), found));
+        }
+    }
+
+    (base_scatter, regions)
+}
+
+fn resolve_transsion_scatters(
+    rom_dir: &Path,
+    io: &DeviceIo<'_>,
+) -> anyhow::Result<(PathBuf, Option<(String, PathBuf)>)> {
+    let (csv_base, mut regions) = parse_version_csv(rom_dir);
+    let base_scatter = csv_base
+        .or_else(|| find_scatter_in_dir(rom_dir))
+        .ok_or_else(|| anyhow::anyhow!("No base scatter file found in '{}'.", rom_dir.display()))?;
+
+    for (name, path) in discover_transsion_regions(rom_dir) {
+        if !regions.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&name)) {
+            regions.push((name, path));
+        }
+    }
+    regions.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let region = resolve_transsion_region(rom_dir, regions, io)?;
+    Ok((base_scatter, region))
+}
 fn region_matches_code(region_name: &str, code: &str) -> bool {
     let r = region_name.to_ascii_uppercase();
     if r == code {
@@ -1354,19 +1508,43 @@ impl DeviceAction for FlashTranssionFirmware {
             return Ok(false);
         };
 
-        let Some(base_scatter) = find_scatter_in_dir(&rom_dir) else {
-            anyhow::bail!("No base scatter file found in '{}'.", rom_dir.display());
-        };
-
-        let regions = discover_transsion_regions(&rom_dir);
-        let selected_region = match resolve_transsion_region(&rom_dir, regions, io) {
-            Ok(region) => region,
-            Err(_) => return Ok(false),
+        let (base_scatter, selected_region) = match resolve_transsion_scatters(&rom_dir, io) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if err.to_string() == "Region selection cancelled." {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
         };
 
         let Some(opts) = TranssionFlashOptions::prompt(io) else {
             return Ok(false);
         };
+
+        let base_raw = std::fs::read_to_string(&base_scatter)?;
+        let base_parsed = parse_scatter_for_validation(&base_scatter, &base_raw)?;
+
+        let mut base_overrides = HashSet::new();
+        let region_data = if let Some((ref region_name, ref region_scatter)) = selected_region {
+            let region_raw = std::fs::read_to_string(region_scatter)?;
+            let region_parsed = parse_scatter_for_validation(region_scatter, &region_raw)?;
+            for entry in region_parsed.partitions() {
+                if entry.download && entry.part.name != "super" {
+                    base_overrides.insert(entry.part.name.clone());
+                }
+            }
+            Some((region_name.clone(), region_scatter.clone(), region_raw, region_parsed))
+        } else {
+            None
+        };
+
+        let storage = active_storage_type(dev);
+        io.status("Validating firmware images...");
+        validate_scatter_images(&base_scatter, &base_parsed, storage, &base_overrides)?;
+        if let Some((_, ref region_scatter, _, ref region_parsed)) = region_data {
+            validate_scatter_images(region_scatter, region_parsed, storage, &HashSet::new())?;
+        }
 
         if opts.backup_nvram {
             io.status("Backing up NV partitions to NV-Backup...");
@@ -1386,12 +1564,15 @@ impl DeviceAction for FlashTranssionFirmware {
         }
 
         io.status("Flashing Base firmware...");
-        flash_scatter_file(dev, io, &base_scatter, "Flashing Base firmware...")?;
+        let base_filtered = disable_overridden_xml_downloads(&base_raw, &base_overrides);
+        let base_dir = base_scatter.parent().unwrap_or_else(|| Path::new(""));
+        flash_scatter_content(dev, io, base_dir, &base_filtered, "Flashing Base firmware...")?;
 
-        if let Some((region_name, region_scatter)) = selected_region {
+        if let Some((region_name, region_scatter, region_raw, _)) = region_data {
             let msg = format!("Flashing {region_name} region firmware...");
             io.status(&msg);
-            flash_scatter_file(dev, io, &region_scatter, &msg)?;
+            let region_dir = region_scatter.parent().unwrap_or_else(|| Path::new(""));
+            flash_scatter_content(dev, io, region_dir, &region_raw, &msg)?;
         }
 
         if !opts.firmware_upgrade
