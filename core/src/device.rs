@@ -217,6 +217,20 @@ impl<'a, P: MtkPort> Device<'a, P> {
     /// Ok(())
     /// # }
     /// ```
+    pub fn reset_connection(&mut self, new_port: P, preloader: Option<&[u8]>) -> Result<()> {
+        let _ = self.port.close();
+        self.port = new_port;
+        if let Some(pl_bytes) = preloader
+            && Preloader::try_read(pl_bytes).is_ok()
+        {
+            self.pl = pl_bytes.to_vec();
+        }
+        self.devinfo = DevInfo::default();
+        self.protocol = None;
+        self.connected = false;
+        Ok(())
+    }
+
     pub fn init(&mut self) -> Result<()> {
         let conn_type = self.port().connection_type();
         let mut pl = PlProtocol::new(&mut self.port);

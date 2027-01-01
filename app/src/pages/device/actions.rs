@@ -10,12 +10,13 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use penumbra::activity::DeviceActivity;
 use penumbra::hacc::LockState;
-use penumbra::port::PortType;
+use penumbra::port::{ConnectionType, PortBackend, PortType};
 use penumbra::{
-    BootMode, Device, Partition, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage, StorageKind,
+    BootMode, Device, MtkPort, Partition, PlProtocol, RPMB_FRAME_DATA_SZ, RpmbRegion, Storage,
+    StorageKind,
 };
 
-use super::worker::{DeviceCommand, DeviceEvent};
+use super::worker::{ConnectParams, DeviceCommand, DeviceEvent, DeviceStatus};
 use crate::components::ActivityExt;
 use crate::helpers::ScatterFiles;
 
@@ -24,6 +25,7 @@ pub struct DeviceIo<'a> {
     cmd_rx: &'a Receiver<DeviceCommand>,
     partitions: &'a [Partition],
     activity: &'a DeviceActivity,
+    params: &'a ConnectParams,
 }
 
 impl<'a> DeviceIo<'a> {
@@ -32,8 +34,9 @@ impl<'a> DeviceIo<'a> {
         cmd_rx: &'a Receiver<DeviceCommand>,
         partitions: &'a [Partition],
         activity: &'a DeviceActivity,
+        params: &'a ConnectParams,
     ) -> Self {
-        Self { event_tx, cmd_rx, partitions, activity }
+        Self { event_tx, cmd_rx, partitions, activity, params }
     }
 
     pub fn activity_handle(&self) -> DeviceActivity {
@@ -1034,6 +1037,8 @@ impl DeviceAction for FlashScatter {
 }
 
 struct TranssionFlashOptions {
+    use_preloader_from_fw: bool,
+    force_brom: bool,
     erase_preloader: bool,
     repartition: bool,
     backup_nvram: bool,
@@ -1046,6 +1051,17 @@ struct TranssionFlashOptions {
 impl TranssionFlashOptions {
     fn prompt(io: &DeviceIo<'_>) -> Option<Self> {
         let choices = vec![
+            (
+                "Connection: Use Preloader from FW".to_string(),
+                "use_preloader_from_fw".to_string(),
+                true,
+            ),
+            ("Connection: Force BROM".to_string(), "force_brom".to_string(), false),
+            (
+                "Connection: Force BROM (Erase Preloader)".to_string(),
+                "erase_preloader".to_string(),
+                false,
+            ),
             ("Pre-Flash: Repartition (PGPT)".to_string(), "repartition".to_string(), true),
             ("Pre-Flash: Backup NVRAM (NV-Backup)".to_string(), "backup_nvram".to_string(), false),
             (
@@ -1058,11 +1074,6 @@ impl TranssionFlashOptions {
                 "firmware_upgrade".to_string(),
                 false,
             ),
-            (
-                "Connection: Force BROM (Erase Preloader)".to_string(),
-                "erase_preloader".to_string(),
-                false,
-            ),
             ("Post-Flash: Reboot".to_string(), "reboot".to_string(), true),
             ("Post-Flash: Reset FRP".to_string(), "reset_frp".to_string(), true),
         ];
@@ -1071,6 +1082,8 @@ impl TranssionFlashOptions {
         let has = |key: &str| selected.iter().any(|s| s == key);
 
         Some(Self {
+            use_preloader_from_fw: has("use_preloader_from_fw"),
+            force_brom: has("force_brom"),
             erase_preloader: has("erase_preloader"),
             repartition: has("repartition"),
             backup_nvram: has("backup_nvram"),
@@ -1080,6 +1093,186 @@ impl TranssionFlashOptions {
             reset_frp: has("reset_frp"),
         })
     }
+}
+
+fn find_fw_preloader(rom_dir: &Path) -> Option<Vec<u8>> {
+    let entries = std::fs::read_dir(rom_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            name.starts_with("preloader_") && name.ends_with(".bin")
+        })
+        .collect();
+
+    candidates.sort();
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Some(bytes);
+        }
+    }
+
+    for fallback in ["preloader.img", "preloader_emmc.img", "preloader_ufs.img"] {
+        let path = rom_dir.join(fallback);
+        if path.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            return Some(bytes);
+        }
+    }
+
+    None
+}
+
+fn detect_region_code(rom_dir: &Path) -> Option<String> {
+    let ini_path = rom_dir.join("tool_custom.ini");
+    if let Ok(ini) = std::fs::read_to_string(&ini_path) {
+        for line in ini.lines() {
+            if let Some(prefix) = line.strip_prefix("buildPrefix=") {
+                let first_seg = prefix.split('/').nth(1).unwrap_or("");
+                if let Some((_, code)) = first_seg.split_once('-') {
+                    let clean = code.trim();
+                    if !clean.is_empty() {
+                        return Some(clean.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+    }
+
+    let dir_name = rom_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if let Some(start) = dir_name.rfind('(') {
+        let inner = &dir_name[start + 1..];
+        let code: String = inner
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
+            .collect();
+        if !code.is_empty() {
+            return Some(code.to_ascii_uppercase());
+        }
+    }
+
+    None
+}
+
+fn region_matches_code(region_name: &str, code: &str) -> bool {
+    let r = region_name.to_ascii_uppercase();
+    if r == code {
+        return true;
+    }
+    match code {
+        "OP" | "OP-M1" => r == "OPEN",
+        "GL" => r == "GLOBAL",
+        "IN" => r == "INDIA",
+        "RU" => r == "RUSSIA",
+        "TR" => r == "TURKEY",
+        "EU" => r == "EUROPE",
+        _ => false,
+    }
+}
+
+fn resolve_transsion_region(
+    rom_dir: &Path,
+    regions: Vec<(String, PathBuf)>,
+    io: &DeviceIo<'_>,
+) -> anyhow::Result<Option<(String, PathBuf)>> {
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    if regions.len() == 1 {
+        return Ok(regions.into_iter().next());
+    }
+
+    if let Some(code) = detect_region_code(rom_dir)
+        && let Some(idx) = regions.iter().position(|(name, _)| region_matches_code(name, &code))
+    {
+        return Ok(Some(regions.into_iter().nth(idx).unwrap()));
+    }
+
+    let items: Vec<(String, u64)> = regions
+        .iter()
+        .map(|(name, scatter)| {
+            let size = std::fs::metadata(scatter.with_file_name("super.img"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            (name.clone(), size)
+        })
+        .collect();
+
+    let Some(chosen) = io.ask_custom_partitions(items) else {
+        anyhow::bail!("Region selection cancelled.");
+    };
+    let target = chosen.into_iter().next();
+    Ok(target.and_then(|name| regions.into_iter().find(|(r, _)| r == &name)))
+}
+
+fn reconnect_for_flash(
+    dev: &mut Device<'_, PortType>,
+    io: &DeviceIo<'_>,
+    rom_dir: &Path,
+    opts: &TranssionFlashOptions,
+) -> anyhow::Result<()> {
+    let fw_preloader = if opts.use_preloader_from_fw { find_fw_preloader(rom_dir) } else { None };
+
+    if opts.erase_preloader
+        && dev.partitions_iter().any(|p| p.name == "preloader" && p.size > 0)
+    {
+        io.status("Erasing preloader (Force BROM)...");
+        dev.erase_partition("preloader", |_, _| {})?;
+    }
+
+    io.status("Disconnecting device to reconnect...");
+    let _ = dev.shutdown();
+    let _ = io.event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Connecting));
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+
+    let new_port = loop {
+        match PortType::find_and_open(io.params.vid, io.params.pid, PortBackend::Auto) {
+            Ok(Some(port)) => break port,
+            Ok(None) => {}
+            Err(_) => {}
+        }
+
+        match io.cmd_rx.recv_timeout(std::time::Duration::from_millis(150)) {
+            Ok(DeviceCommand::Cancel | DeviceCommand::Shutdown)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("Reconnect cancelled.");
+            }
+            _ => {}
+        }
+    };
+
+    dev.reset_connection(new_port, fw_preloader.as_deref())?;
+
+    if opts.force_brom && dev.port().connection_type() == ConnectionType::Preloader {
+        io.status("Crashing preloader to BROM...");
+        let dummy = [0u8; 0x100];
+        let len = dummy.len() as u32;
+        let port = dev.port_mut();
+        let mut pl = PlProtocol::new(port);
+        let _ = pl.send_da(&dummy, len, 0, len);
+        port.reenumerate(0x0E8D, 0x0003)?;
+    }
+
+    io.status("Reconnecting to DA mode...");
+    dev.init()?;
+    dev.enter_da_mode()?;
+
+    let partitions = dev.partitions();
+    let devinfo = dev.devinfo().data();
+    let conn_type = dev.get_connection_type();
+    let _ = io.event_tx.send(DeviceEvent::Connected { devinfo, partitions });
+    let _ = io.event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Connected(conn_type)));
+
+    Ok(())
 }
 
 fn repartition_from_dir(
@@ -1166,24 +1359,9 @@ impl DeviceAction for FlashTranssionFirmware {
         };
 
         let regions = discover_transsion_regions(&rom_dir);
-        let selected_region = if regions.is_empty() {
-            None
-        } else {
-            let items: Vec<(String, u64)> = regions
-                .iter()
-                .map(|(name, scatter)| {
-                    let size = std::fs::metadata(scatter.with_file_name("super.img"))
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    (name.clone(), size)
-                })
-                .collect();
-
-            let Some(chosen) = io.ask_custom_partitions(items) else {
-                return Ok(false);
-            };
-            let target = chosen.into_iter().next();
-            target.and_then(|name| regions.into_iter().find(|(r, _)| r == &name))
+        let selected_region = match resolve_transsion_region(&rom_dir, regions, io) {
+            Ok(region) => region,
+            Err(_) => return Ok(false),
         };
 
         let Some(opts) = TranssionFlashOptions::prompt(io) else {
@@ -1194,6 +1372,8 @@ impl DeviceAction for FlashTranssionFirmware {
             io.status("Backing up NV partitions to NV-Backup...");
             let _ = dump_nv_partitions(dev, io)?;
         }
+
+        reconnect_for_flash(dev, io, &rom_dir, &opts)?;
 
         if opts.format_all {
             io.status("Formatting all partitions...");
@@ -1229,16 +1409,10 @@ impl DeviceAction for FlashTranssionFirmware {
             let _ = erase_frp_partition(dev, io)?;
         }
 
-        if opts.erase_preloader
-            && dev.partitions_iter().any(|p| p.name == "preloader" && p.size > 0)
-        {
-            io.status("Erasing preloader (Force BROM)...");
-            dev.erase_partition("preloader", |_, _| {})?;
-        }
-
         if opts.reboot {
             io.status("Rebooting system...");
             dev.reboot(BootMode::Normal)?;
+            let _ = io.event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Disconnected));
         }
 
         io.progress_finish("Transsion firmware flash complete.");

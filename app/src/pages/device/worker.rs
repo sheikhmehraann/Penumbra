@@ -22,6 +22,7 @@ pub enum DeviceStatus {
     Connected(ConnectionType),
 }
 
+#[derive(Clone)]
 pub struct ConnectParams {
     pub vid: Option<u16>,
     pub pid: Option<u16>,
@@ -212,7 +213,7 @@ fn run_worker(
                 };
 
                 let result = {
-                    let io = DeviceIo::new(&event_tx, &cmd_rx, &partitions, &activity);
+                    let io = DeviceIo::new(&event_tx, &cmd_rx, &partitions, &activity, &params);
                     action.run(&mut dev, &io)
                 };
 
