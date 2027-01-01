@@ -1640,7 +1640,7 @@ pub struct VendorBootPatch;
 
 impl DeviceAction for VendorBootPatch {
     fn label(&self) -> &'static str {
-        "Vendor_boot Patcher (Active Slot)"
+        "Vendor Boot Patcher"
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
@@ -1655,7 +1655,7 @@ pub struct AntiCrackPatch;
 
 impl DeviceAction for AntiCrackPatch {
     fn label(&self) -> &'static str {
-        "AntiCrack Patch (Active Slot)"
+        "AntiCrack Patch"
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
@@ -1670,7 +1670,7 @@ pub struct VbmetaEnableDisable;
 
 impl DeviceAction for VbmetaEnableDisable {
     fn label(&self) -> &'static str {
-        "Vbmeta Enable / Disable (Active Slot)"
+        "Vbmeta Enable / Disable"
     }
 
     fn run(&self, dev: &mut Device<'_, PortType>, io: &DeviceIo<'_>) -> anyhow::Result<bool> {
