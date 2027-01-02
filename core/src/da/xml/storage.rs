@@ -14,27 +14,46 @@ use crate::{DownloadProtocol, Partition, Storage};
 pub fn detect_storage<P: MtkPort>(xml: &mut Xml, port: &mut P) -> Option<StorageKind> {
     xmlcmd!(xml, port, GetHwInfo).ok();
 
-    let reponse = xml.get_upload_file_resp(port).ok()?;
+    let reponse = match xml.get_upload_file_resp(port) {
+        Ok(response) => response,
+        Err(e) => {
+            debug!("Failed to read HW-INFO upload response: {e}");
+            return None;
+        }
+    };
 
-    xml.lifetime_ack(port, XmlCmdLifetime::CmdEnd).ok()?;
-    let storage_str: String = get_tag(&reponse, "storage").ok()?;
+    if let Err(e) = xml.lifetime_ack(port, XmlCmdLifetime::CmdEnd) {
+        debug!("Failed to acknowledge HW-INFO CMD:END: {e}");
+        return None;
+    }
 
-    match storage_str.as_str() {
+    // Some DA builds include the NUL terminator in the uploaded XML length.
+    let reponse = reponse.trim_end_matches('\0');
+    let storage_str: String = match get_tag(reponse, "storage") {
+        Ok(storage) => storage,
+        Err(e) => {
+            debug!("Failed to parse storage tag from HW-INFO response: {e}\n{reponse}");
+            return None;
+        }
+    };
+
+    debug!("HW-INFO storage: {storage_str}");
+    match storage_str.trim().to_ascii_uppercase().as_str() {
         "EMMC" => {
             debug!("eMMC storage detected.");
-            match EmmcStorage::from_xml(&reponse) {
+            match EmmcStorage::from_xml(reponse) {
                 Ok(storage) => return Some(StorageKind::Emmc(storage)),
                 Err(e) => debug!("Failed to parse eMMC HW-INFO response: {e}\n{reponse}"),
             }
         }
         "UFS" => {
             debug!("UFS storage detected.");
-            match UfsStorage::from_xml(&reponse) {
+            match UfsStorage::from_xml(reponse) {
                 Ok(storage) => return Some(StorageKind::Ufs(storage)),
                 Err(e) => debug!("Failed to parse UFS HW-INFO response: {e}\n{reponse}"),
             }
         }
-        _ => {}
+        other => debug!("Unknown storage type in HW-INFO response: {other}"),
     }
 
     None

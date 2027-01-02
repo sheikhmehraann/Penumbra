@@ -263,6 +263,10 @@ impl MtkPort for SerialMTKPort {
         self.port_info.port_name.clone()
     }
 
+    fn is_serial(&self) -> bool {
+        true
+    }
+
     fn location(&self) -> Option<PortLocation> {
         let SerialPortType::UsbPort(usb) = &self.port_info.port_type else {
             return None;

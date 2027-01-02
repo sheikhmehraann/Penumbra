@@ -250,8 +250,93 @@ impl Aarch64Analyzer {
         None
     }
 
+    /// Finds all ADRP+ADD pairs that resolve to `va`.
+    ///
+    /// Returns `(adrp_off, add_off, destination_register)`.
+    pub fn find_va_xrefs(&self, va: u64) -> Vec<(usize, usize, u8)> {
+        let page = va & !0xFFF;
+        let mut refs = Vec::new();
+
+        for off in (0..self.data.len()).step_by(4) {
+            let Some(instr) = self.read_u32(off) else { continue };
+            let pc = self.base_addr + off as u64;
+
+            let Some((adrp_page, reg)) = self.decode_adrp(instr, pc) else {
+                continue;
+            };
+            if adrp_page != page {
+                continue;
+            }
+
+            let end = (off + 64).min(self.data.len());
+            for add_off in (off + 4..end).step_by(4) {
+                let Some(add_instr) = self.read_u32(add_off) else { continue };
+                let Some((rn, rd, imm)) = self.decode_add_imm(add_instr) else {
+                    continue;
+                };
+
+                // Only the first ADD consuming the ADRP result belongs to
+                // this ADRP. Later ADDs in the same basic block may load a
+                // different string in the same page.
+                if rn == reg {
+                    if page + imm as u64 == va {
+                        refs.push((off, add_off, rd));
+                    }
+                    break;
+                }
+            }
+        }
+
+        refs
+    }
+
+    /// Encodes an ADRP+ADD pair at `adrp_off` that loads `target_va` into `rd`.
+    pub fn encode_adrp_add(
+        &self,
+        adrp_off: usize,
+        rd: u8,
+        target_va: u64,
+    ) -> Option<[u8; 8]> {
+        let pc = self.base_addr + adrp_off as u64;
+        let delta = (target_va & !0xFFF).wrapping_sub(pc & !0xFFF) as i64;
+        if delta % 0x1000 != 0 {
+            return None;
+        }
+
+        let imm = delta >> 12;
+        if !(-(1 << 20)..(1 << 20)).contains(&imm) {
+            return None;
+        }
+
+        let imm21 = (imm as u32) & 0x1FFFFF;
+        let immlo = imm21 & 0x3;
+        let immhi = (imm21 >> 2) & 0x7FFFF;
+        let adrp = 0x9000_0000 | (immlo << 29) | (immhi << 5) | u32::from(rd);
+        let add = 0x9100_0000
+            | (((target_va & 0xFFF) as u32) << 10)
+            | (u32::from(rd) << 5)
+            | u32::from(rd);
+
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&adrp.to_le_bytes());
+        out[4..].copy_from_slice(&add.to_le_bytes());
+        Some(out)
+    }
+
     fn find_function_start(&self, from: usize) -> Option<usize> {
         const LIMIT: usize = 0x5000;
+
+        // Handle a function that starts directly at `from` with
+        // `sub sp, sp, #imm` followed by `stp x29, x30, [sp, #imm]`.
+        if let (Some(instr), Some(next)) = (
+            self.read_u32(from).and_then(Self::decode),
+            self.read_u32(from + 4).and_then(Self::decode),
+        ) && Self::is_sub_sp(&instr)
+            && Self::is_stp_fp(&next, false)
+        {
+            return Some(from);
+        }
+
         let end = from.saturating_sub(LIMIT);
 
         for off in (end..=from).rev().step_by(4) {

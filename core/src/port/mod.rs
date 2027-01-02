@@ -248,6 +248,9 @@ pub trait MtkPort: Send {
 
     fn get_baudrate(&self) -> u32;
     fn get_port_name(&self) -> String;
+    fn is_serial(&self) -> bool {
+        false
+    }
     fn location(&self) -> Option<PortLocation>;
     fn set_timeout(&mut self, timeout: Duration) -> Result<()>;
     fn get_timeout(&self) -> Duration;

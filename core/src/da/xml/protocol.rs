@@ -101,6 +101,8 @@ pub struct Xml {
     pub(super) usb_log_channel: bool,
     pub(super) device_log: DeviceLog,
     pub(super) activity: DeviceActivity,
+    /// Flow header read while draining DA log messages and not yet consumed.
+    pending_header: Option<PacketHeader>,
 }
 
 impl Xml {
@@ -115,6 +117,7 @@ impl Xml {
             usb_log_channel: params.usb_log_channel,
             device_log: params.device_log,
             activity: params.activity,
+            pending_header: None,
         }
     }
 
@@ -147,7 +150,17 @@ impl Xml {
         header
     }
 
-    fn read_next_flow_header<P: MtkPort>(&self, port: &mut P) -> Result<PacketHeader> {
+    fn poll_pending_flow<P: MtkPort>(&mut self, port: &mut P) {
+        if self.pending_header.is_none() {
+            self.pending_header = self.flush_usb_logs(port);
+        }
+    }
+
+    fn read_next_flow_header<P: MtkPort>(&mut self, port: &mut P) -> Result<PacketHeader> {
+        if let Some(hdr) = self.pending_header.take() {
+            return Ok(hdr);
+        }
+
         loop {
             let mut buf = [0u8; PacketHeader::SIZE];
             port.read_exact(&mut buf)?;
@@ -398,6 +411,9 @@ impl Xml {
         self.read_ack(port)?;
 
         let packet_length: usize = get_tag_usize(resp, "arg/packet_length")?;
+        // Keep individual serial writes well below the port timeout.
+        let packet_length =
+            if port.is_serial() { packet_length.min(0x4000) } else { packet_length };
         // Store the packet length so that send won't split the data into smaller chunks
         self.write_packed_length = Some(packet_length);
 
@@ -500,7 +516,10 @@ impl Xml {
                 if let Err(e) = writer.write_all(&data) {
                     break 'upload Err(e.into());
                 }
-                if let Err(e) = self.ack(port, None) {
+                self.poll_pending_flow(port);
+                if self.pending_header.is_none()
+                    && let Err(e) = self.ack(port, None)
+                {
                     break 'upload Err(e);
                 }
 
@@ -674,7 +693,7 @@ impl DownloadProtocol for Xml {
     fn send_data<P: MtkPort>(&mut self, port: &mut P, data: &[&[u8]]) -> Result<()> {
         let max_chunk_size = self.write_packed_length.unwrap_or(0x8000);
 
-        self.flush_usb_logs(port);
+        self.poll_pending_flow(port);
 
         for param in data {
             let hdr = PacketHeader::new(DataType::Flow, param.len() as u32).to_bytes();

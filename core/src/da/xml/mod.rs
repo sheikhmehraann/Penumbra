@@ -14,6 +14,6 @@ mod protocol;
 mod storage;
 pub use cmd::*;
 #[cfg(feature = "exploits")]
-pub use patch::{patch_da, patch_da1, patch_da2};
+pub use patch::{patch_da, patch_da1, patch_da2, patch_heap_repair, patch_ufs_polling};
 pub use protocol::Xml;
 mod structs;
