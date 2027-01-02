@@ -19,7 +19,24 @@ pub mod storage;
 pub mod traits;
 mod utils;
 pub use acon::{MMIO, SoC};
-pub use auth::{AuthManager, SignData, SignPurpose, SignRequest, Signer};
+pub use auth::{
+    AuthInspection,
+    AuthKeyInspection,
+    AuthManager,
+    BuiltinAuthProfile,
+    DaSignedRegion,
+    SignData,
+    SignPurpose,
+    SignRequest,
+    Signer,
+    builtin_auth_by_name,
+    builtin_auth_profiles,
+    inspect_auth,
+    read_tool_auth,
+    select_builtin_auth,
+    verify_da_region,
+    verify_pss_sha256,
+};
 pub use da::{BootMode, DownloadProtocol};
 pub use device::{Device, DeviceBuilder};
 pub use devinfo::{DevInfo, DevInfoData};

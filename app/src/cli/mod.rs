@@ -101,6 +101,7 @@ pub struct CliArgs {
     )]
     pub preloader_file: Option<PathBuf>,
     /// The auth file required for DAA and SLA when connecting in bootrom mode.
+    /// If omitted, a built-in Tran-Auth profile is selected automatically when it matches the DA.
     #[arg(
         short,
         long = "auth",
@@ -159,6 +160,7 @@ cli_commands! {
     }
     cli {
         PatchDa(PatchDaArgs),
+        TranAuth(TranAuthArgs),
     }
 }
 
