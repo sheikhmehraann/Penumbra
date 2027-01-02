@@ -206,6 +206,26 @@ declare_options! {
             (auth.username, "Username", "Account username", text),
             (auth.password, "Password", "Account password", masked),
         ]),
+        ("DEVICE", [
+            (
+                device.force_brom_erase_preloader,
+                "Enable Force BROM [Preloader Erase]",
+                "Erase preloader partition and reconnect in BROM mode",
+                toggle,
+            ),
+            (
+                device.force_brom,
+                "Enable Force BROM",
+                "Crash Preloader into BROM mode before DA upload",
+                toggle,
+            ),
+            (
+                device.read_system_info,
+                "Read System Info",
+                "Read partition table and device info after DA connect",
+                toggle,
+            ),
+        ]),
     ]
 }
 

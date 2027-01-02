@@ -146,6 +146,9 @@ impl DevicePage {
             da_data: read(&ctx.da_path),
             preloader_data: read(&ctx.preloader_path),
             auth_data: read(&ctx.auth_file_path),
+            force_brom_erase_preloader: ctx.config.device.force_brom_erase_preloader,
+            force_brom: ctx.config.device.force_brom,
+            read_system_info: ctx.config.device.read_system_info,
         };
 
         let (cmd_tx, event_rx) = worker::spawn(params);
