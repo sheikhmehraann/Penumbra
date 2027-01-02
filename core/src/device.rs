@@ -5,7 +5,6 @@
 use acon::{MMIO, SoC};
 #[cfg(feature = "exploits")]
 use hacc::LockState;
-use hacc::gfh::{GfhFile, GfhKind, GfhType};
 use hacc::{
     BootControl,
     BootControlError,
@@ -19,6 +18,7 @@ use hacc::{
 use log::{info, warn};
 
 use crate::activity::DeviceActivity;
+use crate::auth::{read_tool_auth, select_builtin_auth};
 #[cfg(feature = "exploits")]
 use crate::da::extensions::{KeyDeriveId, KeySize};
 use crate::da::*;
@@ -275,18 +275,31 @@ impl<'a, P: MtkPort> Device<'a, P> {
 
         let devinfo = DevInfo::new(devinfo);
 
+        let mut auth = self.auth_data;
+
+        if conn_type == ConnectionType::Brom
+            && auth.is_none()
+            && devinfo.daa_enabled()
+            && let Some(da) = self.da.as_ref()
+            && let Ok(entry) = Self::get_da_entry(Some(da), &devinfo)
+            && let Some(profile) = select_builtin_auth(&entry)
+        {
+            info!(
+                "Using built-in auth profile '{}' for DA {:04X}:{:04X}",
+                profile.name(),
+                entry.hw_code(),
+                entry.hw_sub_code()
+            );
+            auth = Some(profile.data());
+        }
+
         if (devinfo.sla_enabled() || devinfo.daa_enabled())
             && conn_type == ConnectionType::Brom
-            && let Some(auth) = &self.auth_data
+            && let Some(auth) = auth
         {
             pl.send_auth(auth)?;
             if devinfo.sla_enabled() {
-                let file = GfhFile::try_read(auth)?;
-
-                let Some(GfhKind::ToolAuth(tool_auth)) = file.get_gfh(GfhType::ToolAuth) else {
-                    return Err(PenumbraError::InvalidAuthFile.into());
-                };
-
+                let tool_auth = read_tool_auth(auth)?;
                 let sla_pubk: &[u8] = tool_auth.sla_public_key.n_key();
 
                 // If we have exploits enabled, we can ignore the result of the SLA challenge since

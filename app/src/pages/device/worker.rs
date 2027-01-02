@@ -11,7 +11,7 @@ use std::time::Duration;
 use penumbra::activity::{Activity, DeviceActivity};
 use penumbra::hacc::{Da, Preloader, TryRead};
 use penumbra::port::{ConnectionType, PortBackend, PortType};
-use penumbra::{DevInfoData, Device, DeviceBuilder, MtkPort, Partition, PlProtocol};
+use penumbra::{DevInfoData, Device, DeviceBuilder, Partition};
 
 use super::actions::{DeviceIo, actions};
 
@@ -29,9 +29,6 @@ pub struct ConnectParams {
     pub da_data: Option<Vec<u8>>,
     pub preloader_data: Option<Vec<u8>>,
     pub auth_data: Option<Vec<u8>>,
-    pub force_brom_erase_preloader: bool,
-    pub force_brom: bool,
-    pub read_system_info: bool,
 }
 
 impl ConnectParams {
@@ -174,18 +171,6 @@ fn run_worker(
         }
     };
 
-    if params.force_brom && dev.port().connection_type() == ConnectionType::Preloader {
-        let _ = event_tx.send(DeviceEvent::HeaderStatus("Crashing preloader to BROM...".into()));
-        let dummy = [0u8; 0x100];
-        let len = dummy.len() as u32;
-        let port = dev.port_mut();
-        let mut pl = PlProtocol::new(port);
-        if pl.handshake().is_ok() {
-            let _ = pl.send_da(&dummy, len, 0, len);
-            let _ = port.reenumerate(0x0E8D, 0x0003);
-        }
-    }
-
     if let Err(e) = dev.init() {
         log::error!("Init failed: {e}");
         let _ = event_tx.send(DeviceEvent::Error(format!("Init failed: {e}")));
@@ -200,44 +185,7 @@ fn run_worker(
         return;
     }
 
-    if params.force_brom_erase_preloader
-        && dev.partitions_iter().any(|p| p.name == "preloader" && p.size > 0)
-    {
-        let _ =
-            event_tx.send(DeviceEvent::HeaderStatus("Erasing preloader (Force BROM)...".into()));
-        if let Err(e) = dev.erase_partition("preloader", |_, _| {}) {
-            log::error!("Erasing preloader failed: {e}");
-            let _ = event_tx.send(DeviceEvent::Error(format!("Erasing preloader failed: {e}")));
-            let _ = event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Disconnected));
-            return;
-        }
-        let _ = dev.shutdown();
-        let _ = event_tx.send(DeviceEvent::HeaderStatus("Reconnecting in BROM mode...".into()));
-        thread::sleep(Duration::from_millis(1500));
-
-        let new_port = loop {
-            if let Ok(Some(p)) = PortType::find_and_open(Some(0x0E8D), Some(0x0003), PortBackend::Auto)
-            {
-                break p;
-            }
-            match cmd_rx.recv_timeout(Duration::from_millis(150)) {
-                Ok(DeviceCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-                _ => {}
-            }
-        };
-
-        if let Err(e) = dev.reset_connection(new_port, None)
-            .and_then(|()| dev.init())
-            .and_then(|()| dev.enter_da_mode())
-        {
-            log::error!("BROM reconnect failed: {e}");
-            let _ = event_tx.send(DeviceEvent::Error(format!("BROM reconnect failed: {e}")));
-            let _ = event_tx.send(DeviceEvent::StatusChanged(DeviceStatus::Disconnected));
-            return;
-        }
-    }
-
-    let mut partitions = if params.read_system_info { dev.partitions() } else { Vec::new() };
+    let mut partitions = dev.partitions();
     let devinfo = dev.devinfo().data();
 
     let conn_type = dev.get_connection_type();

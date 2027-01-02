@@ -7,5 +7,19 @@ mod keys;
 #[cfg(feature = "localslakeyring")]
 pub mod local_keyring;
 mod sla;
+mod tran;
 
 pub use sla::{AuthManager, SignData, SignPurpose, SignRequest, Signer};
+pub use tran::{
+    AuthInspection,
+    AuthKeyInspection,
+    BuiltinAuthProfile,
+    DaSignedRegion,
+    builtin_auth_by_name,
+    builtin_auth_profiles,
+    inspect_auth,
+    read_tool_auth,
+    select_builtin_auth,
+    verify_da_region,
+    verify_pss_sha256,
+};
