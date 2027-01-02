@@ -34,36 +34,10 @@ pub struct AuthConfig {
     pub password: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone, Serialize)]
-pub struct DeviceConfig {
-    #[serde(default)]
-    pub force_brom_erase_preloader: bool,
-    #[serde(default)]
-    pub force_brom: bool,
-    #[serde(default = "default_true")]
-    pub read_system_info: bool,
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-impl Default for DeviceConfig {
-    fn default() -> Self {
-        Self {
-            force_brom_erase_preloader: false,
-            force_brom: false,
-            read_system_info: true,
-        }
-    }
-}
-
 #[derive(Debug, Default, Deserialize, Clone, Serialize)]
 pub struct AntumbraConfig {
     pub tui: TuiConfig,
     pub auth: AuthConfig,
-    #[serde(default)]
-    pub device: DeviceConfig,
 }
 
 impl AntumbraConfig {
@@ -78,13 +52,6 @@ impl AntumbraConfig {
         builder = builder.set_default("auth.endpoint", defaults.auth.endpoint)?;
         builder = builder.set_default("auth.username", defaults.auth.username)?;
         builder = builder.set_default("auth.password", defaults.auth.password)?;
-        builder = builder.set_default(
-            "device.force_brom_erase_preloader",
-            defaults.device.force_brom_erase_preloader,
-        )?;
-        builder = builder.set_default("device.force_brom", defaults.device.force_brom)?;
-        builder = builder
-            .set_default("device.read_system_info", defaults.device.read_system_info)?;
 
         if let Some(path) = Self::get_path() {
             builder = builder.add_source(File::from(path).required(false));
