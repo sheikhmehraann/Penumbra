@@ -199,8 +199,14 @@ pub fn read_super_partitions(
     let meta_base = super_part.address + LP_PARTITION_RESERVED_BYTES + (LP_GEOMETRY_SIZE as u64 * 2);
 
     let slot_count = geometry.metadata_slot_count.max(1);
+    let preferred = match crate::pages::device::patchers::detect_active_slot(dev).as_deref() {
+        Ok("_b") if slot_count > 1 => 1,
+        _ => 0,
+    };
+
     let mut last_err = None;
-    for slot in 0..slot_count {
+    for offset in 0..slot_count {
+        let slot = (preferred + offset) % slot_count;
         let slot_off = meta_base + u64::from(slot) * u64::from(geometry.metadata_max_size);
         let mut meta_buf = Vec::with_capacity(geometry.metadata_max_size as usize);
         dev.read_offset(

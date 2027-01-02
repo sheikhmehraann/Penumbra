@@ -248,10 +248,15 @@ impl Xml {
             return Ok(());
         }
 
-        if s.contains("ERR!UNSUPPORTED") {
+        if s.contains("ERR!") {
             return Err(Error::Xml(XmlError::from_message(&resp)));
         }
 
+        debug!(
+            "Unexpected XML acknowledgment: {:?} ({:02X?})",
+            s.trim_end_matches('\0'),
+            &resp
+        );
         Err(ProtocolError::InvalidAck.into())
     }
 

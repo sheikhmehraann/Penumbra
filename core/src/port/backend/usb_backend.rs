@@ -196,6 +196,18 @@ impl MtkPort for UsbMTKPort {
             return Ok(());
         }
 
+        #[cfg(target_os = "windows")]
+        if self
+            .info
+            .driver()
+            .is_some_and(|d| d.eq_ignore_ascii_case("usbser"))
+        {
+            return Err(ConnectionError::OpenFailed(
+                "Device uses usbser driver; falling back to serial backend".into(),
+            )
+            .into());
+        }
+
         let device = {
             let start = Instant::now();
 

@@ -1275,6 +1275,45 @@ fn disable_overridden_xml_downloads(xml: &str, overrides: &HashSet<String>) -> S
     out
 }
 
+fn prefer_ufs_preloader_xml(xml: &str, dir: &Path, storage: Option<StorageType>) -> String {
+    if storage != Some(StorageType::Ufs) || !dir.join("preloader_ufs.img").is_file() {
+        return xml.to_string();
+    }
+
+    let mut out = String::with_capacity(xml.len());
+    let mut in_preloader = false;
+
+    for line in xml.split_inclusive('\n') {
+        if let Some(start) = line.find("<partition_name>")
+            && let Some(end) = line[start + 16..].find("</partition_name>")
+        {
+            let name = line[start + 16..start + 16 + end].trim();
+            in_preloader = name.eq_ignore_ascii_case("preloader");
+        }
+
+        if in_preloader
+            && let Some(s) = line.find("<source_file>")
+            && let Some(e) = line[s + 13..].find("</source_file>")
+        {
+            let src = line[s + 13..s + 13 + e].trim();
+            if src.to_ascii_lowercase().ends_with(".bin") {
+                out.push_str(&line[..s + 13]);
+                out.push_str("preloader_ufs.img");
+                out.push_str(&line[s + 13 + e..]);
+                continue;
+            }
+        }
+
+        if line.contains("</partition_index>") {
+            in_preloader = false;
+        }
+
+        out.push_str(line);
+    }
+
+    out
+}
+
 fn parse_version_csv(rom_dir: &Path) -> (Option<PathBuf>, Vec<(String, PathBuf)>) {
     let csv_path = rom_dir.join("version.csv");
     let Ok(csv) = std::fs::read_to_string(&csv_path) else {
@@ -1582,13 +1621,15 @@ impl DeviceAction for FlashTranssionFirmware {
         io.status("Flashing Base firmware...");
         let base_filtered = disable_overridden_xml_downloads(&base_raw, &base_overrides);
         let base_dir = base_scatter.parent().unwrap_or_else(|| Path::new(""));
-        flash_scatter_content(dev, io, base_dir, &base_filtered, "Flashing Base firmware...")?;
+        let base_xml = prefer_ufs_preloader_xml(&base_filtered, base_dir, storage);
+        flash_scatter_content(dev, io, base_dir, &base_xml, "Flashing Base firmware...")?;
 
         if let Some((region_name, region_scatter, region_raw, _)) = region_data {
             let msg = format!("Flashing {region_name} region firmware...");
             io.status(&msg);
             let region_dir = region_scatter.parent().unwrap_or_else(|| Path::new(""));
-            flash_scatter_content(dev, io, region_dir, &region_raw, &msg)?;
+            let region_xml = prefer_ufs_preloader_xml(&region_raw, region_dir, storage);
+            flash_scatter_content(dev, io, region_dir, &region_xml, &msg)?;
         }
 
         if !opts.firmware_upgrade

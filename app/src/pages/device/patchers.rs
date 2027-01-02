@@ -484,8 +484,14 @@ impl<'a, 'b> ExtentReader<'a, 'b> {
                 continue;
             }
             let take = rem.min(ext_bytes - cur);
-            let phys = self.super_addr + ext.target_data * 512 + cur;
-            self.dev.read_offset(phys, take, self.section, &mut out, |_, _| {})?;
+            if ext.target_type == 0 {
+                let phys = self.super_addr + ext.target_data * 512 + cur;
+                self.dev.read_offset(phys, take, self.section, &mut out, |_, _| {})?;
+            } else if ext.target_type == 1 {
+                out.resize(out.len() + take as usize, 0);
+            } else {
+                bail!("Unsupported LP extent target_type {} in '{}'", ext.target_type, self.lp_part.name);
+            }
             rem -= take;
             cur = 0;
             if rem == 0 {
@@ -493,7 +499,14 @@ impl<'a, 'b> ExtentReader<'a, 'b> {
             }
         }
         if out.len() != len {
-            bail!("Short read from LP partition '{}'", self.lp_part.name);
+            bail!(
+                "Short read from LP partition '{}' (offset={}, requested={}, got={}, size={})",
+                self.lp_part.name,
+                offset,
+                len,
+                out.len(),
+                self.lp_part.size
+            );
         }
         Ok(out)
     }
@@ -510,6 +523,13 @@ impl<'a, 'b> ExtentReader<'a, 'b> {
                 continue;
             }
             let take = rem.min(ext_bytes - cur) as usize;
+            if ext.target_type != 0 {
+                bail!(
+                    "Cannot patch non-linear LP extent (target_type={}) in '{}'",
+                    ext.target_type,
+                    self.lp_part.name
+                );
+            }
             let phys = self.super_addr + ext.target_data * 512 + cur;
             let mut cursor = Cursor::new(&data[pos..pos + take]);
             self.dev.write_offset(phys, take as u64, self.section, &mut cursor, |_, _| {})?;
