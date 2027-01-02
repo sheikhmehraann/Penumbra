@@ -511,9 +511,9 @@ impl DevicePage {
 
     fn render_content(&mut self, frame: &mut Frame<'_>, area: Rect, ctx: &AppCtx) {
         let [menu_area, _, info_area] = Layout::horizontal([
-            Constraint::Percentage(30),
+            Constraint::Percentage(34),
             Constraint::Length(2),
-            Constraint::Percentage(70),
+            Constraint::Percentage(66),
         ])
         .areas(area);
 
@@ -532,6 +532,7 @@ impl DevicePage {
             .title(" Actions ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
             .border_style(ctx.theme.style_border(self.menu.is_focused()));
         frame.render_widget(menu_block.clone(), menu_area);
         self.menu.render(menu_block.inner(menu_area), frame.buffer_mut(), &ctx.theme);
@@ -540,6 +541,7 @@ impl DevicePage {
             .title(" Device Info ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
             .border_style(ctx.theme.style_border(self.partition_list.is_focused()));
         frame.render_widget(info_block.clone(), info_area);
         let inner = info_block.inner(info_area);
@@ -683,13 +685,16 @@ impl Page for DevicePage {
         }
 
         if let Some((imei1, imei2, field)) = &self.imei_modal {
-            let popup_area = area.centered_pct(55, 32);
+            let popup_w = area.width.saturating_sub(6).min(60);
+            let popup_h = area.height.saturating_sub(4).min(9);
+            let popup_area = area.centered_fixed(popup_w, popup_h);
             let buf = frame.buffer_mut();
             Clear.render(popup_area, buf);
             let block = Block::default()
                 .title(" Write IMEI (Leave blank to keep slot unchanged) ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
+                .padding(Padding::horizontal(1))
                 .border_style(Style::default().fg(ctx.theme.accent));
             let f1_prefix = if *field == 0 { ">> " } else { "   " };
             let f2_prefix = if *field == 1 { ">> " } else { "   " };

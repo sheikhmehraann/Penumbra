@@ -59,7 +59,15 @@ impl<'a> MainLayout<'a> {
         let [content, footer] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
-        render_content(content, buf);
+        let pad_x = if content.width >= 60 { 2 } else { 1 };
+        let padded = Rect::new(
+            content.x.saturating_add(pad_x),
+            content.y,
+            content.width.saturating_sub(pad_x * 2),
+            content.height.saturating_sub(1),
+        );
+
+        render_content(padded, buf);
 
         if let Some(text) = self.footer_text {
             Footer::new(text).render(footer, buf, theme);

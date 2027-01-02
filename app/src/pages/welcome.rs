@@ -136,7 +136,8 @@ impl Page for WelcomePage {
                     .style(ctx.theme.style_accent());
                 Widget::render(logo, logo_block, buf);
 
-                let menu_area = menu_block.centered_fixed(80, 13);
+                let menu_width = menu_block.width.saturating_sub(2).min(76);
+                let menu_area = menu_block.centered_fixed(menu_width, menu_block.height);
                 self.menu.render(menu_area, buf, &ctx.theme);
 
                 let da_span = match &ctx.da_path {

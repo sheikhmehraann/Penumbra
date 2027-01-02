@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::prelude::*;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 
 use crate::app::AppCtx;
 use crate::components::FormField;
@@ -139,13 +139,14 @@ impl<F: FormField> FormPage<F> {
     ) {
         // TODO: Make macros because, please.
         MainLayout::new().with_footer(help_text).render(area, buf, theme, |content_area, buf| {
+            let outer_margin = if content_area.width < 90 || content_area.height < 28 { 1 } else { 2 };
             let inner_layout = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(3), // Title
                     Constraint::Min(1),    // Form
                 ])
-                .margin(2)
+                .margin(outer_margin)
                 .split(content_area);
 
             Paragraph::new(title)
@@ -153,9 +154,10 @@ impl<F: FormField> FormPage<F> {
                 .style(theme.style_title())
                 .render(inner_layout[0], buf);
 
+            let form_width = inner_layout[1].width.saturating_sub(2).min(80);
             let list_center = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Fill(1), Constraint::Length(80), Constraint::Fill(1)])
+                .constraints([Constraint::Fill(1), Constraint::Length(form_width), Constraint::Fill(1)])
                 .split(inner_layout[1])[1];
 
             let total_items = self.total_items();
@@ -219,12 +221,13 @@ impl<F: FormField> FormPage<F> {
                     Block::default()
                         .title(format!(" {} ", section.title))
                         .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
                         .border_style(Style::default().fg(theme.muted))
                         .render(section_area, buf);
                 }
 
                 let inner_v_y = current_v_y.saturating_add(1);
-                let inner_x = list_center.x.saturating_add(1);
+                let inner_x = list_center.x.saturating_add(2);
                 let inner_width = list_center.width.saturating_sub(4);
 
                 for (local_idx, item) in section.items.iter_mut().enumerate() {
